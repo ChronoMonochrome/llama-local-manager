@@ -1,0 +1,39 @@
+
+services:
+  llama-manager:
+    image: python:3.12-slim
+    container_name: llama-manager
+    restart: unless-stopped
+
+    working_dir: /media/chrono/a2234bb0-fba0-4d65-a4a9-edb7e4f20491/AI
+
+    volumes:
+      - /media/chrono/a2234bb0-fba0-4d65-a4a9-edb7e4f20491/AI:/media/chrono/a2234bb0-fba0-4d65-a4a9-edb7e4f20491/AI
+      - /media/chrono/0d580643-5999-42d6-9512-03503b8874cb/dev/llamampere-ui-src/tools/ui/dist:/media/chrono/0d580643-5999-42d6-9512-03503b8874cb/dev/llamampere-ui-src/tools/ui/dist:ro
+
+    ports:
+      - "127.0.0.1:8080:8080"
+
+    gpus: all
+
+    environment:
+      LISTEN_HOST: "0.0.0.0"
+      LISTEN_PORT: "8080"
+
+      BACKEND_HOST: "127.0.0.1"
+      BACKEND_PORT: "18080"
+
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+
+      PYTHONUNBUFFERED: "1"
+
+    command:
+      - /bin/sh
+      - -c
+      - |
+        pip install --no-cache-dir pyngrok &&
+        exec python3 llama_manager.py
+
+    init: true
+    shm_size: "2gb"

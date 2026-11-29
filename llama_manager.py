@@ -531,12 +531,12 @@ def main() -> None:
             }
 
             if path_only in ("/unload", "/admin/unload"):
-                if not self._is_local_request():
-                    self._send_json(
-                        403,
-                        {"error": "Unload is allowed only from localhost"},
-                    )
-                    return
+                #if not self._is_local_request():
+                #    self._send_json(
+                #        403,
+                #        {"error": "Unload is allowed only from localhost"},
+                #    )
+                #    return
 
                 stopped = stop_backend(manual=True)
                 self._send_json(200, {
