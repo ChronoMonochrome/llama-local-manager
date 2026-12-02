@@ -22,7 +22,7 @@ logger = logging.getLogger("moe-cache-tune")
 # большой MoE cache + CPU share = 0.
 CPU_SHARE = 0.0
 
-N_PREDICT = 2048
+N_PREDICT = 1024
 PROMPT = (
     "The lighthouse keeper had kept a logbook for thirty-one years, "
     "and in all that time he had never once written down a lie. "

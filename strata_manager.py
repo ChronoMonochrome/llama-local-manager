@@ -1190,13 +1190,98 @@ def main() -> None:
 
             path_only = self.path.split("?", 1)[0]
 
+            # ------------------------------------------------
+            # Read request body BEFORE any early return
+            # ------------------------------------------------
+
+            transfer_encoding = (
+                self.headers.get(
+                    "Transfer-Encoding",
+                    "",
+                ).lower()
+            )
+
+            if (
+                transfer_encoding
+                and transfer_encoding != "identity"
+            ):
+
+                self._send_json(
+                    501,
+                    {
+                        "error": (
+                            "Chunked request bodies "
+                            "are not supported."
+                        )
+                    },
+                )
+
+                self.close_connection = True
+                return
+
+            try:
+
+                length = int(
+                    self.headers.get(
+                        "Content-Length",
+                        "0",
+                    ) or "0"
+                )
+
+            except ValueError:
+
+                self._send_json(
+                    400,
+                    {
+                        "error": "Invalid Content-Length"
+                    },
+                )
+
+                self.close_connection = True
+                return
+
+            if length < 0:
+
+                self._send_json(
+                    400,
+                    {
+                        "error": "Invalid Content-Length"
+                    },
+                )
+
+                self.close_connection = True
+                return
+
+            req_body = (
+                self.rfile.read(length)
+                if length > 0
+                else None
+            )
+
+            if (
+                length > 0
+                and (
+                    req_body is None
+                    or len(req_body) != length
+                )
+            ):
+
+                self.close_connection = True
+                return
+
+            # ------------------------------------------------
+            # Shutdown protection
+            # ------------------------------------------------
+
             if shutdown_event.is_set():
+
                 self._send_json(
                     503,
                     {
                         "error": "Server is shutting down."
                     },
                 )
+
                 return
 
             # ------------------------------------------------
@@ -1216,6 +1301,7 @@ def main() -> None:
                         active = active_requests
 
                     if active > 0:
+
                         self._send_json(
                             409,
                             {
@@ -1227,6 +1313,7 @@ def main() -> None:
                                 "active_requests": active,
                             },
                         )
+
                         return
 
                 self._send_json(
@@ -1248,7 +1335,6 @@ def main() -> None:
             # ------------------------------------------------
 
             with state_lock:
-
                 manual_hold = unloaded_manually
 
             wake_paths = {
@@ -1259,7 +1345,7 @@ def main() -> None:
                 "/completion",
             }
 
-            # Только реальные запросы генерации могут разбудить модель.
+            # Only actual generation requests can wake the model.
             is_wake_request = (
                 self.command == "POST"
                 and path_only in wake_paths
@@ -1303,6 +1389,7 @@ def main() -> None:
             try:
 
                 try:
+
                     backend_ready = ensure_backend(
                         allow_manual_wake=is_wake_request,
                     )
@@ -1330,7 +1417,9 @@ def main() -> None:
                                 503,
                                 {
                                     "status": "unloaded",
-                                    "error": "Model is manually unloaded",
+                                    "error": (
+                                        "Model is manually unloaded"
+                                    ),
                                 },
                             )
 
@@ -1343,97 +1432,19 @@ def main() -> None:
                     )
 
                     try:
+
                         self._send_json(
                             503,
                             {
                                 "error": str(exc),
                             },
                         )
+
                     except (
                         BrokenPipeError,
                         ConnectionResetError,
                     ):
                         pass
-
-                    return
-
-                # --------------------------------------------
-                # Request body
-                # --------------------------------------------
-
-                transfer_encoding = (
-                    self.headers.get(
-                        "Transfer-Encoding",
-                        "",
-                    ).lower()
-                )
-
-                if (
-                    transfer_encoding
-                    and transfer_encoding != "identity"
-                ):
-
-                    self._send_json(
-                        501,
-                        {
-                            "error": (
-                                "Chunked request bodies "
-                                "are not supported."
-                            )
-                        },
-                    )
-
-                    return
-
-                try:
-
-                    length = int(
-                        self.headers.get(
-                            "Content-Length",
-                            "0",
-                        ) or "0"
-                    )
-
-                except ValueError:
-
-                    self._send_json(
-                        400,
-                        {
-                            "error": "Invalid Content-Length"
-                        },
-                    )
-
-                    return
-
-                if length < 0:
-
-                    self._send_json(
-                        400,
-                        {
-                            "error": "Invalid Content-Length"
-                        },
-                    )
-
-                    return
-
-                req_body = (
-                    self.rfile.read(length)
-                    if length > 0
-                    else None
-                )
-
-                if (
-                    length > 0
-                    and req_body is not None
-                    and len(req_body) != length
-                ):
-
-                    self._send_json(
-                        400,
-                        {
-                            "error": "Incomplete request body"
-                        },
-                    )
 
                     return
 
@@ -1459,10 +1470,12 @@ def main() -> None:
                     not in {
                         "host",
                         "content-length",
+                        "transfer-encoding",
                     }
                 }
 
                 if req_body is not None:
+
                     headers["Content-Length"] = str(
                         len(req_body)
                     )
@@ -1529,6 +1542,7 @@ def main() -> None:
                     )
 
                     try:
+
                         self._send_json(
                             502,
                             {
@@ -1564,6 +1578,7 @@ def main() -> None:
                     self.close_connection = True
 
             finally:
+
                 request_leave()
 
         # ----------------------------------------------------
