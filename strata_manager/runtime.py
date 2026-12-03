@@ -19,6 +19,7 @@ from .config import (
     get_strata_settings,
     get_system_prompt_settings,
     write_strata_defaults,
+    configure_refusal_projection,
 )
 from .ngrok_manager import start_ngrok_tunnel, stop_ngrok_tunnel
 from .system_prompt import inject_system_prompt
@@ -393,6 +394,10 @@ def main() -> None:
                         preset_to_save,
                         preset_to_load,
                     )
+
+            # Engine flags (including control vectors) belong in the
+            # Strata run config JSON, not in `strata launch` CLI args.
+            configure_refusal_projection(env_map, strata_settings["model_path"])
 
             cmd = [
                 "launch",

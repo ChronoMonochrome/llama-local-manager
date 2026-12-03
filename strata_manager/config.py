@@ -309,3 +309,217 @@ def write_strata_defaults(env_map: dict[str, str]) -> Path:
     temporary_path.replace(defaults_path)
     logger.info("Настройки Strata записаны в %s", defaults_path)
     return defaults_path
+
+
+# ============================================================
+# Optional refusal-direction projection (Strata engine args)
+# ============================================================
+
+REFUSAL_VECTOR_FILENAME = "Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+
+
+def _engine_config_candidates(env_map: dict[str, str]) -> list[Path]:
+    """Find Strata's strata-<model>.json engine config."""
+    explicit = (env_map.get("STRATA_ENGINE_CONFIG") or "").strip()
+    if explicit:
+        return [Path(explicit).expanduser()]
+
+    roots_raw = (env_map.get("STRATA_ENGINE_CONFIG_DIRS") or "").strip()
+    if roots_raw:
+        roots = [Path(p.strip()).expanduser() for p in roots_raw.split(os.pathsep) if p.strip()]
+    else:
+        roots = [
+            Path("/opt/strata"),
+            Path("/data/install"),
+            Path("/data"),
+            Path("/data/config/strata"),
+        ]
+
+    found: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.exists():
+            continue
+        try:
+            candidates = root.rglob("strata-*.json")
+            for candidate in candidates:
+                # Do not accidentally edit backups or preset files.
+                if candidate.name.endswith(".bak") or "launch-presets" in candidate.parts:
+                    continue
+                try:
+                    data = json.loads(candidate.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("args"), list):
+                    resolved = str(candidate.resolve())
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        found.append(candidate)
+        except OSError:
+            continue
+    return found
+
+
+def _remove_control_vector_args(
+    args: list[Any],
+    vector_filename: str,
+    *,
+    remove_all: bool = False,
+) -> list[Any]:
+    """Remove configured projection flags while preserving unrelated engine args."""
+    has_our_vector = any(
+        str(args[i]) == "--control-vector-scaled"
+        and i + 1 < len(args)
+        and vector_filename.lower() in str(args[i + 1]).lower()
+        for i in range(len(args))
+    )
+    if not remove_all and not has_our_vector:
+        return list(args)
+
+    result: list[Any] = []
+    i = 0
+    while i < len(args):
+        item = str(args[i])
+        if item == "--control-vector-scaled" and i + 1 < len(args):
+            i += 2
+            continue
+        if item == "--control-vector-layer-range":
+            i += 3
+            continue
+        if item in {"--cvec-mode", "--cvec-dir"}:
+            i += 2
+            continue
+        result.append(args[i])
+        i += 1
+    return result
+
+
+def configure_refusal_projection(
+    env_map: dict[str, str],
+    model_path: Path,
+) -> Path | None:
+    """
+    Enable/disable the refusal-direction projection in Strata's engine
+    config. Engine flags belong in strata-<model>.json -> args, not in
+    `strata launch` arguments.
+    """
+    enabled = _parse_bool(env_map.get("STRATA_REFUSAL_PROJECTION"), default=False)
+    vector_raw = (
+        env_map.get("STRATA_REFUSAL_VECTOR_PATH")
+        or f"/models/{REFUSAL_VECTOR_FILENAME}"
+    ).strip()
+    vector_path = Path(vector_raw).expanduser()
+    if not vector_path.is_absolute():
+        vector_path = model_path / vector_path
+
+    candidates = _engine_config_candidates(env_map)
+    if not candidates:
+        if enabled:
+            explicit = (env_map.get("STRATA_ENGINE_CONFIG") or "").strip()
+            raise FileNotFoundError(
+                "Включена STRATA_REFUSAL_PROJECTION, но не найден "
+                "strata-<model>.json с массивом args. Укажите точный путь "
+                "через STRATA_ENGINE_CONFIG или каталог через "
+                "STRATA_ENGINE_CONFIG_DIRS."
+            )
+        return None
+
+    if len(candidates) > 1:
+        explicit = (env_map.get("STRATA_ENGINE_CONFIG") or "").strip()
+        if not explicit:
+            model_hint = (env_map.get("STRATA_MODEL") or "").strip().lower()
+            if model_hint:
+                normalized_hint = re.sub(r"[^a-z0-9]+", "", model_hint)
+                matching = []
+                for candidate in candidates:
+                    try:
+                        candidate_data = json.loads(candidate.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    searchable = candidate.name.lower()
+                    searchable += " " + " ".join(
+                        str(item).lower() for item in candidate_data.get("args", [])
+                    )
+                    normalized_searchable = re.sub(r"[^a-z0-9]+", "", searchable)
+                    if normalized_hint in normalized_searchable:
+                        matching.append(candidate)
+                if len(matching) == 1:
+                    candidates = matching
+
+        if len(candidates) > 1:
+            raise RuntimeError(
+                "Найдено несколько конфигов Strata: "
+                + ", ".join(str(p) for p in candidates)
+                + ". Укажите нужный файл через STRATA_ENGINE_CONFIG."
+            )
+
+    config_file = candidates[0]
+    if not config_file.is_file():
+        if enabled:
+            raise FileNotFoundError(f"Не найден конфиг Strata: {config_file}")
+        return None
+
+    payload = json.loads(config_file.read_text(encoding="utf-8"))
+    args = payload.get("args")
+    if not isinstance(args, list):
+        if enabled:
+            raise ValueError(f"В {config_file} нет массива args")
+        return None
+
+    args = _remove_control_vector_args(
+        args, REFUSAL_VECTOR_FILENAME, remove_all=enabled
+    )
+
+    if enabled:
+        if not vector_path.is_file():
+            raise FileNotFoundError(
+                f"Включена проекция, но файл вектора не найден: {vector_path}. "
+                "Скачайте его в каталог модели или исправьте STRATA_REFUSAL_VECTOR_PATH."
+            )
+
+        strength = (env_map.get("STRATA_REFUSAL_VECTOR_STRENGTH") or "1.0").strip()
+        layer_start = _parse_int(env_map, "STRATA_REFUSAL_LAYER_START", 4)
+        layer_end = _parse_int(env_map, "STRATA_REFUSAL_LAYER_END", 44)
+        if layer_start < 0 or layer_end < layer_start:
+            raise ValueError("Некорректный диапазон STRATA_REFUSAL_LAYER_START/END")
+
+        args.extend([
+            "--control-vector-scaled",
+            f"{vector_path.resolve()}:{strength}",
+            "--control-vector-layer-range",
+            str(layer_start),
+            str(layer_end),
+            "--cvec-mode",
+            "project",
+            "--cvec-dir",
+            "per-layer",
+        ])
+
+    payload["args"] = args
+
+    # Keep one original copy for rollback; subsequent toggles remain idempotent.
+    backup = config_file.with_suffix(config_file.suffix + ".refusal-vector.bak")
+    if not backup.exists():
+        shutil.copy2(config_file, backup)
+
+    temporary = config_file.with_suffix(config_file.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(config_file)
+
+    logger.info(
+        "Refusal-direction projection %s в %s",
+        "ВКЛЮЧЕНА" if enabled else "выключена",
+        config_file,
+    )
+    if enabled:
+        logger.info(
+            "Control vector: %s, layers %s-%s, strength %s",
+            vector_path,
+            layer_start,
+            layer_end,
+            strength,
+        )
+    return config_file
