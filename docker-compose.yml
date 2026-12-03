@@ -1,83 +1,53 @@
-
 services:
   strata-manager:
     build:
       context: .
       dockerfile: Dockerfile
-
     image: strata-manager:0.2.23
     container_name: strata-manager
     restart: unless-stopped
-
     working_dir: /app
-
     env_file:
       - .env
-
     volumes:
-      # Исходные GGUF-файлы.
       - ${MODEL_HOST_PATH}:/models:ro
-
-      # Постоянные данные Strata.
       - ./strata-data:/data
-
-      # Глобальные настройки Strata.
       - ./strata-config:/data/config/strata
-
     ports:
       - "127.0.0.1:8080:8080"
-
     gpus: all
-
     environment:
       BASE_DIR: /app
-
       STRATA_BIN: /opt/strata/terminal/bin/strata
       STRATA_MODEL_PATH: /models
-      STRATA_PORT: "18080"
-
-      LISTEN_HOST: "0.0.0.0"
-      LISTEN_PORT: "8080"
-
-      BACKEND_HOST: "127.0.0.1"
-
       HOME: /data/home
       XDG_CONFIG_HOME: /data/config
       XDG_STATE_HOME: /data/state
       STRATA_INSTALL_DIR: /data/install
-
+      LISTEN_HOST: "0.0.0.0"
+      LISTEN_PORT: "8080"
+      BACKEND_HOST: "127.0.0.1"
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
-
       PYTHONUNBUFFERED: "1"
-
     healthcheck:
       disable: true
-
     shm_size: "2gb"
-
     ulimits:
       memlock:
         soft: -1
         hard: -1
-
     stop_grace_period: 2m
 
-  # ngrok работает отдельно и проксирует запросы
-  # на HTTP-сервер менеджера внутри Docker-сети.
   ngrok:
     image: ngrok/ngrok:latest
     container_name: strata-ngrok
     restart: unless-stopped
-
     depends_on:
       - strata-manager
-
     command:
       - http
       - --domain=${NGROK_STATIC_DOMAIN}
       - strata-manager:8080
-
     environment:
       NGROK_AUTHTOKEN: ${NGROK_TOKEN}
-

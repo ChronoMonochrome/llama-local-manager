@@ -1,19 +1,40 @@
-# Qwen Local Inference Manager & WebUI
+# Strata Manager
 
-Single-file Python manager (`llama_manager.py`) for running **Qwen3.8-Flash-Next** (`llama-server` with 65,536 context, `q4_0` KV cache, vision `mmproj`, on-demand startup, idle auto-unload, localhost `/unload`, optional `pyngrok` tunnel, and a built-in WebUI on `/`).
+## Modules
 
-## Quick Start
-
-1. Copy `.env_example` to `.env` and adjust settings as needed.
-2. Run the manager:
-
-```bash
-python3 llama_manager.py
-
-```
-
-3. Open `http://127.0.0.1:8080/` for the WebUI, use `http://127.0.0.1:8080/v1` for OpenAI-compatible clients, or call `POST http://127.0.0.1:8080/unload` locally to unload the model.
+- `strata_manager.py` — application entry point.
+- `strata_manager/config.py` — environment loading, Strata settings and generated defaults.
+- `strata_manager/system_prompt.py` — system-prompt injection for Chat Completions and Responses APIs.
+- `strata_manager/ngrok_manager.py` — ngrok lifecycle.
+- `strata_manager/runtime.py` — backend lifecycle, idle watcher and HTTP reverse proxy.
 
 ## Configuration
 
-All paths, ports, timeouts, `llama-server` flags, and `pyngrok` options are configured via environment variables in `.env`. See `.env_example` for the full list of parameters and defaults.
+Copy `.env.example` to `.env` and set at least:
+
+- `MODEL_HOST_PATH` — host directory containing model files (Docker bind mount source).
+- `STRATA_PRESET` — preset name.
+- `STRATA_CONTEXT_SIZE` — context window size.
+- `STRATA_KV_CACHE` — KV cache type.
+- `REASONING_BUDGET_TOKENS` — reasoning budget written to `run-defaults.json`.
+
+`STRATA_MODEL_PATH` inside the container normally remains `/models`.
+
+The project root is derived from the location of `strata_manager/config.py`; no host-specific
+absolute path is embedded in the Python code. The `.env` file is loaded from that project root.
+
+At startup the manager generates `run-defaults.json` in
+`$STRATA_CONFIG_DIR`, or `$XDG_CONFIG_HOME/strata` when `STRATA_CONFIG_DIR` is unset.
+With the supplied Compose configuration this is `/data/config/strata/run-defaults.json`,
+which is persisted by `./strata-config`.
+
+Changing `MODEL_HOST_PATH` and `STRATA_PRESET` in `.env` selects a different mounted model
+and preset on the next container start. The manager does not pass `--save-preset`, so it
+does not save over or mutate preset files. The selected preset is passed to the launch
+command and is also used when stopping the backend.
+
+Rebuild after changing source files:
+
+```bash
+docker compose up -d --build
+```

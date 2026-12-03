@@ -1,0 +1,1 @@
+"""Strata Manager application package."""
