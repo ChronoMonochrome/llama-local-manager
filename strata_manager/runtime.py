@@ -19,6 +19,7 @@ from .config import (
     get_strata_settings,
     get_system_prompt_settings,
     write_strata_defaults,
+    configure_refusal_projection,
 )
 from .ngrok_manager import start_ngrok_tunnel, stop_ngrok_tunnel
 from .system_prompt import inject_system_prompt
@@ -322,10 +323,11 @@ def main() -> None:
     # --------------------------------------------------------
     # Start Strata
     # --------------------------------------------------------
-
     def ensure_backend(
         allow_manual_wake: bool = False,
     ) -> bool:
+
+        from pathlib import Path
 
         nonlocal backend_started
         nonlocal unloaded_manually
@@ -339,7 +341,6 @@ def main() -> None:
                 if unloaded_manually and not allow_manual_wake:
                     return False
 
-                # Снимаем блокировку только для запроса генерации.
                 if allow_manual_wake:
                     unloaded_manually = False
 
@@ -353,63 +354,357 @@ def main() -> None:
 
             logger.info("Запускаем Strata...")
 
-            logger.info(
-                "Модель: %s",
-                strata_settings["model_path"],
-            )
+            # -------------------------------------------------
+            # Выбор файла модели и пользовательского label
+            # -------------------------------------------------
 
-            logger.info(
-                "Preset: %s",
-                strata_settings["preset"],
-            )
+            model_path = Path(
+                str(strata_settings["model_path"])
+            ).expanduser()
 
-            logger.info("Drafting: off")
+            custom_model_file = (
+                env_map.get("STRATA_MODEL_FILE") or ""
+            ).strip()
 
-            logger.info(
-                "Backend: %s",
-                backend_url,
-            )
+            custom_label = (
+                env_map.get("STRATA_CUSTOM_LABEL") or ""
+            ).strip()
 
-            # Создаём целевой пресет через штатный механизм Strata,
-            # только если он ещё не существует.
-            preset_to_load = strata_settings["preset"]
-            preset_to_save = None
-            base_preset = strata_settings.get("base_preset")
-            target_preset_file = strata_settings["preset_file"]
+            if custom_model_file:
 
-            if base_preset and base_preset != strata_settings["preset"]:
-                if target_preset_file.is_file():
-                    logger.info(
-                        "Найден сохранённый пресет %s: %s",
-                        strata_settings["preset"],
-                        target_preset_file,
+                candidate = Path(
+                    custom_model_file
+                ).expanduser()
+
+                if not candidate.is_absolute():
+
+                    model_root = (
+                        model_path
+                        if model_path.is_dir()
+                        else model_path.parent
                     )
+
+                    candidate = model_root / candidate
+
+                if not candidate.is_file():
+                    raise FileNotFoundError(
+                        "Файл пользовательской модели не найден: "
+                        f"{candidate}"
+                    )
+
+                model_path = candidate
+
+                if not custom_label:
+                    custom_label = model_path.stem
+
+                logger.info(
+                    "Используется пользовательская модель: %s",
+                    model_path,
+                )
+
+                logger.info(
+                    "Custom label: %s",
+                    custom_label,
+                )
+
+            # -------------------------------------------------
+            # Определение семейства ПОСЛЕ выбора файла модели
+            # -------------------------------------------------
+
+            model_name_lower = model_path.name.lower()
+
+            is_qwen4 = bool(
+                strata_settings.get("is_qwen4")
+                or "qwen4-35b-a3b" in model_name_lower
+            )
+
+            if is_qwen4:
+
+                if "compact" in model_name_lower:
+                    qwen4_model = "compact"
+                elif "balanced" in model_name_lower:
+                    qwen4_model = "balanced"
                 else:
-                    preset_to_load = base_preset
-                    preset_to_save = strata_settings["preset"]
-                    logger.info(
-                        "Пресет %s ещё не существует. Создаём его "
-                        "на основе %s средствами Strata.",
-                        preset_to_save,
-                        preset_to_load,
-                    )
+                    qwen4_model = (
+                        strata_settings.get("model_name")
+                        or "balanced"
+                    ).lower()
+
+                logger.info(
+                    "Обнаружен Qwen4: model=%s, family=qwen4-35b-a3b",
+                    qwen4_model,
+                )
+
+            logger.info("Модель: %s", model_path)
+            logger.info("Preset: %s", strata_settings["preset"])
+
+            # -------------------------------------------------
+            # Чтение переключателей из .env
+            # -------------------------------------------------
+
+            def env_value(name, default="off"):
+                return (
+                    env_map.get(name) or default
+                ).strip().lower()
+
+            # Vision
+            vision = env_value(
+                "STRATA_VISION",
+                strata_settings.get("vision") or "off",
+            )
+
+            if vision in ("true", "yes", "1", "enabled"):
+                vision = "on"
+            elif vision in ("false", "no", "0", "disabled", ""):
+                vision = "off"
+
+            if vision not in ("on", "off", "auto"):
+                logger.warning(
+                    "Неизвестное значение STRATA_VISION=%s. Используем off.",
+                    vision,
+                )
+                vision = "off"
+
+            # -------------------------------------------------
+            # MTP: on / off / auto
+            # -------------------------------------------------
+
+            mtp = env_value(
+                "STRATA_MTP",
+                strata_settings.get("mtp") or "off",
+            )
+
+            if mtp in ("true", "yes", "1", "enabled"):
+                mtp = "on"
+            elif mtp in ("false", "no", "0", "disabled", ""):
+                mtp = "off"
+
+            if mtp not in ("on", "off", "auto"):
+                logger.warning(
+                    "Неизвестное значение STRATA_MTP=%s. Используем auto.",
+                    mtp,
+                )
+                mtp = "auto"
+
+            # -------------------------------------------------
+            # Drafting должен соответствовать режиму MTP
+            # -------------------------------------------------
+
+            if mtp == "on":
+                drafting = "mtp"
+            elif mtp == "off":
+                drafting = "off"
+            else:
+                drafting = "auto"
+
+            logger.info(
+                "MTP: %s",
+                mtp,
+            )
+
+            logger.info(
+                "Drafting: %s",
+                drafting,
+            )
+
+            # -------------------------------------------------
+            # Loop
+            # -------------------------------------------------
+
+            loop = env_value(
+                "STRATA_LOOP",
+                env_map.get("LOOP") or "off",
+            )
+
+            if loop in ("true", "yes", "1", "enabled", "on"):
+                loop = "on"
+            else:
+                loop = "off"
+
+            # Передача LOOP дочернему процессу Strata.
+            os.environ["LOOP"] = loop
+
+            logger.info("Vision: %s", vision)
+            logger.info("Loop: %s", loop)
+
+            if is_qwen4:
+                logger.info(
+                    "Qwen4 configuration: model=%s, PLE=q4, "
+                    "MTP=%s, Drafting=%s, Vision=%s, Loop=%s",
+                    qwen4_model,
+                    mtp,
+                    drafting,
+                    vision,
+                    loop,
+                )
+
+            logger.info("Backend: %s", backend_url)
+
+            # -------------------------------------------------
+            # Выбор пресета
+            # -------------------------------------------------
+
+            target_preset_file = strata_settings["preset_file"]
+            base_preset = strata_settings.get("base_preset")
+            target_preset = strata_settings["preset"]
+
+            target_exists = target_preset_file.is_file()
+
+            preset_to_load = None
+            preset_to_save = None
+            create_from_family = False
+
+            if target_exists:
+
+                logger.info(
+                    "Найден сохранённый пресет %s: %s",
+                    target_preset,
+                    target_preset_file,
+                )
+
+                preset_to_load = target_preset
+
+            elif base_preset and base_preset != target_preset:
+
+                preset_to_load = base_preset
+                preset_to_save = target_preset
+
+                logger.info(
+                    "Пресет %s ещё не существует. Создаём его "
+                    "на основе %s средствами Strata.",
+                    preset_to_save,
+                    preset_to_load,
+                )
+
+            else:
+
+                create_from_family = True
+                preset_to_save = target_preset
+
+                logger.info(
+                    "Пресет %s ещё не существует. Создаём новый "
+                    "пресет из STRATA_FAMILY/STRATA_MODEL.",
+                    target_preset,
+                )
+
+            # -------------------------------------------------
+            # Настройка refusal projection
+            # -------------------------------------------------
+
+            # Qwen4 Q4 Lite 0.1.74 не поддерживает refusal projection.
+            # Используем исходный путь каталога моделей для helper.
+            configure_refusal_projection(
+                env_map,
+                str(strata_settings["model_path"]),
+            )
+
+            # -------------------------------------------------
+            # Сборка команды
+            # -------------------------------------------------
 
             cmd = [
                 "launch",
                 "--model-path",
-                str(strata_settings["model_path"]),
+                str(model_path),
                 "--drafting",
-                "off",
-                "--context", str(strata_settings["context_size"]),
-                "--kv", strata_settings["kv_cache"],
-                "--preset", preset_to_load,
+                drafting,
+                "--context",
+                str(strata_settings["context_size"]),
+                "--kv",
+                strata_settings["kv_cache"],
             ]
 
+            # Пользовательская сборка Strata.
+            if custom_label:
+                cmd.extend([
+                    "--custom-label",
+                    custom_label,
+                ])
+
+            # Загрузка существующего или базового пресета.
+            if preset_to_load:
+                cmd.extend([
+                    "--preset",
+                    preset_to_load,
+                ])
+
+            # -------------------------------------------------
+            # Qwen4: явное указание family, model и PLE
+            # -------------------------------------------------
+
+            if is_qwen4:
+
+                cmd.extend([
+                    "--model",
+                    qwen4_model,
+                    "--family",
+                    "qwen4-35b-a3b",
+                    "--ple",
+                    "q4",
+                    "--mtp",
+                    mtp,
+                ])
+
+            elif create_from_family:
+
+                model_family = strata_settings.get("model_family")
+
+                if not model_family:
+                    raise RuntimeError(
+                        "Целевой пресет отсутствует, "
+                        "STRATA_BASE_PRESET пуст и не задан "
+                        "STRATA_FAMILY. Укажите семейство модели "
+                        "или существующий базовый пресет."
+                    )
+
+                cmd.extend([
+                    "--family",
+                    model_family,
+                ])
+
+            # -------------------------------------------------
+            # Сохранение отдельного пресета
+            # -------------------------------------------------
+
             if preset_to_save:
+
                 model_name = strata_settings.get("model_name")
-                if model_name:
-                    cmd.extend(["--model", model_name])
-                cmd.extend(["--save-preset", preset_to_save])
+
+                if model_name and not is_qwen4:
+                    cmd.extend([
+                        "--model",
+                        model_name,
+                    ])
+
+                cmd.extend([
+                    "--save-preset",
+                    preset_to_save,
+                ])
+
+            # -------------------------------------------------
+            # Vision
+            # -------------------------------------------------
+
+            cmd.extend([
+                "--vision",
+                vision,
+            ])
+
+            # -------------------------------------------------
+            # Tune
+            # -------------------------------------------------
+
+            tune = strata_settings.get("tune")
+
+            if tune:
+                cmd.extend([
+                    "--tune",
+                    tune,
+                ])
+
+            # -------------------------------------------------
+            # Сетевые параметры
+            # -------------------------------------------------
 
             cmd.extend([
                 "--port",
@@ -420,6 +715,19 @@ def main() -> None:
                 "--yes",
                 "--no-tui",
             ])
+
+            logger.info(
+                "Команда запуска Strata подготовлена."
+            )
+
+            logger.info(
+                "Запускаем: %s",
+                " ".join(str(arg) for arg in cmd),
+            )
+
+            # -------------------------------------------------
+            # Запуск Strata
+            # -------------------------------------------------
 
             try:
 
@@ -497,6 +805,7 @@ def main() -> None:
                 logger.exception("Ошибка запуска Strata.")
 
                 try:
+
                     cleanup = run_strata_command(
                         [
                             "launch",

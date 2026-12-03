@@ -3,14 +3,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: strata-manager:0.2.23
+    image: strata-manager:0.2.27
     container_name: strata-manager
     restart: unless-stopped
     working_dir: /app
     env_file:
       - .env
     volumes:
-      - ${MODEL_HOST_PATH}:/models:ro
+      - ${MODEL_HOST_PATH}:/models
       - ./strata-data:/data
       - ./strata-config:/data/config/strata
     ports:

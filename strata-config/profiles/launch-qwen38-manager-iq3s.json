@@ -1,0 +1,10 @@
+{
+  "id": "launch-qwen38-manager-iq3s",
+  "overrides": {
+    "host": "127.0.0.1",
+    "parallel": 1,
+    "port": 18080
+  },
+  "schema_version": 1,
+  "source_config": "/data/state/strata/launch/qwen38-manager-iq3s.json"
+}
