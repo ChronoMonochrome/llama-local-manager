@@ -1,4 +1,4 @@
-FROM ghcr.io/niko1221/strata:0.2.27-cuda13
+FROM ghcr.io/niko1221/strata:0.2.29-cuda13
 
 WORKDIR /app
 

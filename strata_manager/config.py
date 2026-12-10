@@ -172,10 +172,13 @@ def get_strata_settings(
     # follow the legacy STRATA_BASE_PRESET path.
     model_root = model_path if model_path.is_dir() else model_path.parent
     qwen4_balanced = model_root / "Qwen4-35B-A3B-Balanced.strata"
+    custom_model_file = (env_map.get("STRATA_MODEL_FILE") or "").strip()
+    custom_model_name = Path(custom_model_file).name.lower() if custom_model_file else ""
     is_qwen4 = (
         model_family.lower() == "qwen4-35b-a3b"
+        or "qwen4-35b-a3b" in custom_model_name
         or qwen4_balanced.is_file()
-        or model_path.name.lower() == "qwen4-35b-a3b-balanced.strata"
+        or "qwen4-35b-a3b" in model_path.name.lower()
     )
 
     ple_mode = ""
@@ -185,9 +188,10 @@ def get_strata_settings(
         # Do not inherit the Qwen3.8 base preset. Qwen4 has its own engine,
         # model package, PLE sidecar and tokenizer layout.
         model_path = qwen4_balanced if qwen4_balanced.is_file() else model_path
-        model_name = "balanced"
+        inferred_variant = "compact" if "compact" in custom_model_name else "balanced"
+        model_name = inferred_variant
         model_family = "qwen4-35b-a3b"
-        preset = requested_preset or "Qwen4-Manager-Balanced"
+        preset = requested_preset or f"Qwen4-Manager-{inferred_variant.title()}"
         base_preset = ""
         vision = vision or "off"
         tune = tune or "skip"
@@ -207,9 +211,16 @@ def get_strata_settings(
     preset_filename = re.sub(r"[^a-z0-9._-]+", "-", preset.lower()).strip("-")
     preset_file = strata_config_dir / "launch-presets" / f"{preset_filename}.json"
 
+    data_dir = Path(
+        (env_map.get("STRATA_DATA_DIR") or "/data").strip()
+    ).expanduser()
+    if not data_dir.is_absolute():
+        data_dir = (base_dir / data_dir).resolve()
+
     return {
         "base_dir": base_dir,
         "model_path": model_path.resolve(),
+        "data_dir": data_dir.resolve(),
         "preset": preset,
         "base_preset": base_preset,
         "model_name": model_name,
@@ -293,7 +304,7 @@ def get_system_prompt_settings(
     if not prompt:
         prompt = (
             env_map.get("SYSTEM_PROMPT") or ""
-        ).replace("\\n", "\n").strip()
+        ).replace("\n", "\n").strip()
 
     if mode == "off":
         prompt = ""
@@ -354,7 +365,7 @@ def write_strata_defaults(env_map: dict[str, str]) -> Path:
 # Optional refusal-direction projection (Strata engine args)
 # ============================================================
 
-REFUSAL_VECTOR_FILENAME = "Huihui-Qwen3.8-Flash-Next-refusal-direction-r.gguf"
+REFUSAL_VECTOR_FILENAME = "Qwen3.8-Flash-Next-refusal-projection.gguf"
 
 
 def _engine_config_candidates(env_map: dict[str, str]) -> list[Path]:
@@ -433,202 +444,306 @@ def _remove_control_vector_args(
     return result
 
 
+
+
+def _select_engine_config(
+    candidates: list[Path],
+    model_path: Path,
+    *,
+    explicit: bool = False,
+) -> tuple[Path | None, list[Path]]:
+    """Choose the engine config most specifically associated with a model.
+
+    Custom GGUF imports can leave both a generic quantization config and a
+    custom-import config referencing the same shard. Prefer explicit
+    custom_source metadata, then --native, --model and --ple-gguf matches.
+    Remaining ties are resolved by sorted path, never by filesystem traversal
+    order, and are logged instead of blocking the user.
+    """
+    model_path = Path(model_path).expanduser().resolve()
+    scored: list[tuple[int, str, Path]] = []
+
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+
+        score = 0
+        custom_source = payload.get("custom_source")
+        if custom_source:
+            source = Path(str(custom_source))
+            if source.name == model_path.name:
+                # The custom-import record is the most precise identity.
+                score = max(score, 100)
+
+        args = payload.get("args")
+        if isinstance(args, list):
+            for index, value in enumerate(args[:-1]):
+                flag = str(value)
+                if flag not in {"--native", "--model", "--ple-gguf"}:
+                    continue
+                referenced = Path(str(args[index + 1]))
+                if referenced.name != model_path.name:
+                    continue
+                flag_score = {
+                    "--native": 90,
+                    "--model": 80,
+                    "--ple-gguf": 60,
+                }[flag]
+                score = max(score, flag_score)
+
+            # Last-resort basename match for older Strata config formats.
+            if score == 0 and any(
+                Path(str(value)).name == model_path.name for value in args
+            ):
+                score = 10
+
+        if score:
+            scored.append((score, str(candidate.resolve()), candidate))
+
+    if not scored:
+        return None, []
+
+    highest = max(item[0] for item in scored)
+    best = sorted(
+        (item for item in scored if item[0] == highest),
+        key=lambda item: item[1],
+    )
+    selected = best[0][2]
+    all_matches = [item[2] for item in sorted(scored, key=lambda item: (-item[0], item[1]))]
+
+    if len(all_matches) > 1:
+        logger.warning(
+            "Для модели %s найдено несколько engine-конфигов: %s. "
+            "Выбран наиболее специфичный: %s (score=%s).",
+            model_path.name,
+            ", ".join(str(path) for path in all_matches),
+            selected,
+            highest,
+        )
+    else:
+        logger.info("Выбран engine-конфиг для %s: %s", model_path.name, selected)
+
+    return selected, all_matches
+
+
+def configure_engine_data_paths(
+    env_map: dict[str, str],
+    model_path: Path,
+) -> list[Path]:
+    """Resolve engine pack/tokenizer paths against mounted and persistent pack roots."""
+    model_path = Path(model_path).expanduser().resolve()
+    data_dir = Path((env_map.get("STRATA_DATA_DIR") or "/data").strip()).expanduser().resolve()
+    packs_roots = [
+        Path("/packs"),
+        data_dir / "Strata-data" / "packs",
+        data_dir / "packs",
+    ]
+    candidates = _engine_config_candidates(env_map)
+
+    config_file, matched = _select_engine_config(
+        candidates,
+        model_path,
+        explicit=bool((env_map.get("STRATA_ENGINE_CONFIG") or "").strip()),
+    )
+    if config_file is None:
+        logger.info(
+            "Engine config для %s пока не создан; пути паков перенастроим после подготовки.",
+            model_path.name,
+        )
+        return []
+
+    payload = json.loads(config_file.read_text(encoding="utf-8"))
+    changed = False
+    base_model = str(payload.get("base_model") or "").strip().lower()
+
+    def find_pack(pack_name: str) -> Path | None:
+        # Keep an exact prepared-pack name when it exists. Some Strata custom
+        # imports generate a synthetic name although the prepared pack is the
+        # standard quantization pack (for example IQ2_XS).
+        names = [pack_name]
+        if base_model and base_model not in names:
+            names.append(base_model)
+        for name in names:
+            for root in packs_roots:
+                candidate = root / name
+                if candidate.is_dir():
+                    return candidate
+        return None
+
+    def rebase_pack_path(raw: Any) -> Any:
+        nonlocal changed
+        path = Path(str(raw))
+        parts = path.parts
+        if "packs" not in parts:
+            return raw
+        index = parts.index("packs")
+        if index + 1 >= len(parts):
+            return raw
+
+        pack_name = parts[index + 1]
+        target = find_pack(pack_name)
+        if target is None:
+            logger.warning(
+                "Pack %s (base_model=%s) не найден в каталогах: %s; исходный путь оставлен: %s",
+                pack_name, base_model or "не указан",
+                ", ".join(str(root) for root in packs_roots), raw,
+            )
+            return raw
+
+        suffix = parts[index + 2:]
+        rebased = target.joinpath(*suffix) if suffix else target
+        if not rebased.exists():
+            logger.warning("Путь внутри подготовленного pack не существует: %s", rebased)
+            return raw
+        if str(rebased) != str(raw):
+            changed = True
+            logger.info("Pack path: %s -> %s", raw, rebased)
+            return str(rebased)
+        return raw
+
+    args = payload.get("args")
+    if isinstance(args, list):
+        rewritten = list(args)
+        for i, value in enumerate(rewritten[:-1]):
+            if str(value) == "--pack":
+                rewritten[i + 1] = rebase_pack_path(rewritten[i + 1])
+        payload["args"] = rewritten
+        if isinstance(payload.get("args_written"), list):
+            written = list(payload["args_written"])
+            for i, value in enumerate(written[:-1]):
+                if str(value) == "--pack":
+                    written[i + 1] = rebase_pack_path(written[i + 1])
+            payload["args_written"] = written
+
+    tokenizer = payload.get("tokenizer")
+    if tokenizer:
+        payload["tokenizer"] = rebase_pack_path(tokenizer)
+
+    if changed:
+        temporary = config_file.with_suffix(config_file.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(config_file)
+        logger.info("Engine pack/tokenizer paths обновлены в %s", config_file)
+    else:
+        logger.info("Engine pack/tokenizer paths не требуют изменений: %s", config_file)
+    return [config_file]
+
+
 def configure_refusal_projection(
     env_map: dict[str, str],
     model_path: Path,
 ) -> Path | None:
-    """
-    Enable/disable the refusal-direction projection in Strata's engine
-    config. Engine flags belong in strata-<model>.json -> args, not in
-    `strata launch` arguments.
+    """Apply the refusal vector to the engine config belonging to this model.
+
+    Strata's engine reads command-line engine options from ``args``.  ``user_args``
+    is metadata used by some Manager versions and is deliberately kept free of
+    duplicate multi-value flags.
     """
     enabled = _parse_bool(env_map.get("STRATA_REFUSAL_PROJECTION"), default=False)
     if not enabled:
-        # Do not edit an explicitly configured engine JSON when projection is off.
-        # This is important when switching model families: a stale Qwen3 config
-        # must never be rewritten during a Qwen4 startup.
         return None
 
+    model_path = Path(model_path).expanduser().resolve()
     vector_raw = (
         env_map.get("STRATA_REFUSAL_VECTOR_PATH")
         or f"/models/{REFUSAL_VECTOR_FILENAME}"
     ).strip()
     vector_path = Path(vector_raw).expanduser()
     if not vector_path.is_absolute():
-        vector_path = model_path / vector_path
+        vector_path = model_path.parent / vector_path
+    vector_path = vector_path.resolve()
 
-    candidates = _engine_config_candidates(env_map)
-    if not candidates:
-        if enabled:
-            explicit = (env_map.get("STRATA_ENGINE_CONFIG") or "").strip()
-            raise FileNotFoundError(
-                "Включена STRATA_REFUSAL_PROJECTION, но не найден "
-                "strata-<model>.json с массивом args. Укажите точный путь "
-                "через STRATA_ENGINE_CONFIG или каталог через "
-                "STRATA_ENGINE_CONFIG_DIRS."
-            )
-        return None
+    if not vector_path.is_file():
+        raise FileNotFoundError(
+            f"Включена проекция, но файл вектора не найден: {vector_path}"
+        )
 
     explicit = (env_map.get("STRATA_ENGINE_CONFIG") or "").strip()
-    model_root = model_path if model_path.is_dir() else model_path.parent
-    is_qwen4 = (
-        (env_map.get("STRATA_FAMILY") or "").strip().lower() == "qwen4-35b-a3b"
-        or model_path.name.lower() == "qwen4-35b-a3b-balanced.strata"
-        or (model_root / "Qwen4-35B-A3B-Balanced.strata").is_file()
+    if explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        candidates = _engine_config_candidates(env_map)
+
+    # Resolve duplicate generic/custom configs consistently with pack rebasing.
+    config_file, matched = _select_engine_config(
+        candidates,
+        model_path,
+        explicit=bool(explicit),
     )
-
-    if not explicit and is_qwen4:
-        # Never let a Qwen4 refusal vector modify an old Qwen3 engine config.
-        # Select only a config whose filename or serialized args identify Qwen4.
-        qwen4_candidates: list[Path] = []
-        for candidate in candidates:
-            try:
-                candidate_data = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            searchable = candidate.name.lower() + " " + json.dumps(
-                candidate_data, ensure_ascii=False
-            ).lower()
-            if "qwen4" in searchable or "qwen4-35b-a3b" in searchable:
-                qwen4_candidates.append(candidate)
-
-        if len(qwen4_candidates) == 1:
-            candidates = qwen4_candidates
-        elif len(qwen4_candidates) > 1:
-            balanced_candidates = [
-                p for p in qwen4_candidates
-                if "balanced" in p.name.lower()
-                or "balanced" in p.read_text(encoding="utf-8", errors="ignore").lower()
-            ]
-            if len(balanced_candidates) == 1:
-                candidates = balanced_candidates
-            else:
-                raise RuntimeError(
-                    "Найдено несколько engine-конфигов Qwen4: "
-                    + ", ".join(str(p) for p in qwen4_candidates)
-                    + ". Укажите точный STRATA_ENGINE_CONFIG."
-                )
-        else:
-            raise RuntimeError(
-                "Включена STRATA_REFUSAL_PROJECTION для Qwen4, но не найден "
-                "engine-конфиг, однозначно относящийся к Qwen4. Старые Qwen3 "
-                "конфиги намеренно не используются. Найденные кандидаты: "
-                + (", ".join(str(p) for p in candidates) if candidates else "нет")
-                + ". Запустите Qwen4 один раз без проекции, затем укажите точный "
-                "файл через STRATA_ENGINE_CONFIG, если автопоиск снова не сработает."
-            )
-
-    elif not explicit and len(candidates) > 1:
-        model_hint = (env_map.get("STRATA_MODEL") or "").strip().lower()
-        if model_hint:
-            normalized_hint = re.sub(r"[^a-z0-9]+", "", model_hint)
-            matching = []
-            for candidate in candidates:
-                try:
-                    candidate_data = json.loads(candidate.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    continue
-                searchable = candidate.name.lower()
-                searchable += " " + " ".join(
-                    str(item).lower() for item in candidate_data.get("args", [])
-                )
-                normalized_searchable = re.sub(r"[^a-z0-9]+", "", searchable)
-                if normalized_hint in normalized_searchable:
-                    matching.append(candidate)
-            if len(matching) == 1:
-                candidates = matching
-
-        if len(candidates) > 1:
-            raise RuntimeError(
-                "Найдено несколько конфигов Strata: "
-                + ", ".join(str(p) for p in candidates)
-                + ". Укажите нужный файл через STRATA_ENGINE_CONFIG."
-            )
-
-    config_file = candidates[0]
-    if not config_file.is_file():
-        if enabled:
-            raise FileNotFoundError(f"Не найден конфиг Strata: {config_file}")
-        return None
-
+    if config_file is None:
+        raise RuntimeError(
+            "Не удалось определить engine-конфигурацию для модели "
+            f"{model_path}. Ни один конфиг не ссылается на выбранный файл."
+        )
     payload = json.loads(config_file.read_text(encoding="utf-8"))
     args = payload.get("args")
     if not isinstance(args, list):
-        if enabled:
-            raise ValueError(f"В {config_file} нет массива args")
-        return None
+        raise ValueError(f"В {config_file} нет массива args")
 
-    args = _remove_control_vector_args(
-        args, vector_path.name, remove_all=enabled
-    )
-    # Strata stores user-supplied engine flags in `user_args`. Keeping the
-    # same multi-value control-vector flags in both `args` and `user_args`
-    # can leave the second layer value as a stray argv token on startup.
+    def rebase_model_sidecars(values: list[Any]) -> list[Any]:
+        rebased: list[Any] = []
+        for value in values:
+            token = str(value)
+            candidate_path = model_path.parent / Path(token).name
+            if token.startswith("/") and candidate_path.is_file():
+                rebased.append(str(candidate_path.resolve()))
+            else:
+                rebased.append(value)
+        return rebased
+
+    # If the shared model directory was mounted at a different location,
+    # keep the native model and adjacent split shard paths aligned with the
+    # selected file rather than retaining stale /models/<basename> paths.
+    args = rebase_model_sidecars(args)
+    args = _remove_control_vector_args(args, vector_path.name, remove_all=True)
     user_args = payload.get("user_args", [])
     if not isinstance(user_args, list):
         user_args = []
-    user_args = _remove_control_vector_args(
-        user_args, vector_path.name, remove_all=enabled
-    )
-    args_written = payload.get("args_written")
-    if isinstance(args_written, list):
-        args_written = _remove_control_vector_args(
-            args_written, vector_path.name, remove_all=enabled
-        )
+    user_args = _remove_control_vector_args(user_args, vector_path.name, remove_all=True)
 
-    if enabled:
-        if not vector_path.is_file():
-            raise FileNotFoundError(
-                f"Включена проекция, но файл вектора не найден: {vector_path}. "
-                "Скачайте его в каталог модели или исправьте STRATA_REFUSAL_VECTOR_PATH."
-            )
+    strength = (env_map.get("STRATA_REFUSAL_VECTOR_STRENGTH") or "1.0").strip()
+    layer_start = _parse_int(env_map, "STRATA_REFUSAL_LAYER_START", 4)
+    layer_end = _parse_int(env_map, "STRATA_REFUSAL_LAYER_END", 44)
+    if layer_start < 0 or layer_end < layer_start:
+        raise ValueError("Некорректный диапазон STRATA_REFUSAL_LAYER_START/END")
 
-        strength = (env_map.get("STRATA_REFUSAL_VECTOR_STRENGTH") or "1.0").strip()
-        layer_start = _parse_int(env_map, "STRATA_REFUSAL_LAYER_START", 4)
-        layer_end = _parse_int(env_map, "STRATA_REFUSAL_LAYER_END", 44)
-        if layer_start < 0 or layer_end < layer_start:
-            raise ValueError("Некорректный диапазон STRATA_REFUSAL_LAYER_START/END")
-
-        user_args.extend([
-            "--control-vector-scaled",
-            f"{vector_path.resolve()}:{strength}",
-            "--control-vector-layer-range",
-            str(layer_start),
-            str(layer_end),
-            "--cvec-mode",
-            "project",
-            "--cvec-dir",
-            "per-layer",
-        ])
-
+    projection_args = [
+        "--control-vector-scaled", f"{vector_path}:{strength}",
+        "--control-vector-layer-range", str(layer_start), str(layer_end),
+        "--cvec-mode", "project",
+        "--cvec-dir", "per-layer",
+    ]
+    args.extend(projection_args)
     payload["args"] = args
+    if isinstance(payload.get("vision"), dict):
+        vision_model = payload["vision"].get("model")
+        if vision_model:
+            adjacent = model_path.parent / Path(str(vision_model)).name
+            if adjacent.is_file():
+                payload["vision"]["model"] = str(adjacent.resolve())
+    # Keep launcher's user_args clear: projection is already in engine args.
     payload["user_args"] = user_args
-    if isinstance(args_written, list):
-        payload["args_written"] = args_written
+    if isinstance(payload.get("args_written"), list):
+        payload["args_written"] = _remove_control_vector_args(
+            rebase_model_sidecars(payload["args_written"]), vector_path.name, remove_all=True
+        ) + projection_args
 
-    # Keep one original copy for rollback; subsequent toggles remain idempotent.
     backup = config_file.with_suffix(config_file.suffix + ".refusal-vector.bak")
     if not backup.exists():
         shutil.copy2(config_file, backup)
-
     temporary = config_file.with_suffix(config_file.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temporary.replace(config_file)
 
     logger.info(
-        "Refusal-direction projection %s в %s",
-        "ВКЛЮЧЕНА" if enabled else "выключена",
-        config_file,
+        "Refusal-direction projection включена: config=%s vector=%s layers=%s-%s strength=%s",
+        config_file, vector_path, layer_start, layer_end, strength,
     )
-    if enabled:
-        logger.info(
-            "Control vector: %s, layers %s-%s, strength %s",
-            vector_path,
-            layer_start,
-            layer_end,
-            strength,
-        )
     return config_file

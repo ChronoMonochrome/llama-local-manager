@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import http.server
+import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import socketserver
 import subprocess
 import threading
 import time
 from typing import Any
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -20,16 +23,80 @@ from .config import (
     get_system_prompt_settings,
     write_strata_defaults,
     configure_refusal_projection,
+    configure_engine_data_paths,
 )
 from .ngrok_manager import start_ngrok_tunnel, stop_ngrok_tunnel
 from .system_prompt import inject_system_prompt
+from .model_registry import discover_models, read_state, write_state
 
 logger = logging.getLogger("strata-manager")
+
+
+def _model_scoped_strata_settings(
+    env_map: dict[str, str],
+    model: dict[str, str],
+    configured_preset: str,
+) -> dict[str, Any]:
+    """Avoid reusing a Strata preset that is bound to a different model file."""
+    settings = get_strata_settings(env_map)
+    preset_file = settings["preset_file"]
+    selected_path = Path(model["path"]).expanduser().resolve()
+
+    if preset_file.is_file():
+        try:
+            saved = json.loads(preset_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            saved = {}
+
+        saved_model_path = saved.get("model_path") if isinstance(saved, dict) else None
+        if saved_model_path:
+            try:
+                saved_path = Path(str(saved_model_path)).expanduser().resolve()
+            except (OSError, ValueError):
+                saved_path = None
+
+            if saved_path is not None and saved_path != selected_path:
+                base = configured_preset or settings["preset"]
+                model_key = model.get("id") or selected_path.stem
+                suffix = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(model_key)).strip("-._").lower()
+                scoped_preset = f"{base}-{suffix}" if suffix else base
+                env_map["STRATA_PRESET"] = scoped_preset
+                settings = get_strata_settings(env_map)
+
+                # Guard against an old scoped preset that was itself rebound.
+                scoped_file = settings["preset_file"]
+                if scoped_file.is_file():
+                    try:
+                        scoped_saved = json.loads(scoped_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        scoped_saved = {}
+                    scoped_path_value = scoped_saved.get("model_path") if isinstance(scoped_saved, dict) else None
+                    if scoped_path_value:
+                        try:
+                            scoped_path = Path(str(scoped_path_value)).expanduser().resolve()
+                        except (OSError, ValueError):
+                            scoped_path = None
+                        if scoped_path is not None and scoped_path != selected_path:
+                            digest = hashlib.sha1(str(selected_path).encode("utf-8")).hexdigest()[:8]
+                            env_map["STRATA_PRESET"] = f"{scoped_preset}-{digest}"
+                            settings = get_strata_settings(env_map)
+
+                logger.warning(
+                    "Пресет %s привязан к другой модели (%s). Для %s выбран отдельный пресет %s.",
+                    preset_file.name,
+                    saved_model_path,
+                    selected_path,
+                    settings["preset"],
+                )
+
+    return settings
+
 
 
 def main() -> None:
 
     env_map = load_env_map()
+    configured_strata_preset = (env_map.get("STRATA_PRESET") or "").strip()
     write_strata_defaults(env_map)
 
     # --------------------------------------------------------
@@ -98,6 +165,53 @@ def main() -> None:
         env_map.get("DEFAULT_MODEL_ID")
         or "qwen3.8-flash"
     ).strip()
+
+    model_root = Path(strata_settings["model_path"])
+    if not model_root.is_dir():
+        model_root = model_root.parent
+    model_catalog = discover_models(model_root)
+    state_root = Path(env_map.get("XDG_STATE_HOME") or "/data/state").expanduser()
+    manager_state_file = state_root / "strata-manager" / "state.json"
+    persisted_state = read_state(manager_state_file)
+    configured_model_file = (env_map.get("STRATA_MODEL_FILE") or "").strip()
+    selected_model = next(
+        (item for item in model_catalog if configured_model_file and
+         Path(item["path"]).resolve() == (model_root / configured_model_file).resolve()
+         or configured_model_file and Path(item["path"]).resolve() == Path(configured_model_file).resolve()),
+        None,
+    )
+    if selected_model is None and persisted_state.get("last_model_id"):
+        selected_model = next((m for m in model_catalog if m["id"] == persisted_state["last_model_id"]), None)
+    if selected_model is None and model_catalog:
+        selected_model = model_catalog[0]
+    active_model_id = selected_model["id"] if selected_model else default_model_id
+    if selected_model:
+        default_model_id = selected_model["id"]
+        env_map["STRATA_MODEL_FILE"] = selected_model["path"]
+        env_map["STRATA_CUSTOM_LABEL"] = selected_model["name"]
+        selected_name_lower = selected_model["name"].lower()
+        if "qwen4-35b-a3b" in selected_name_lower:
+            env_map["STRATA_FAMILY"] = "qwen4-35b-a3b"
+            env_map["STRATA_MODEL"] = "Compact" if "compact" in selected_name_lower else "Balanced"
+            if not (env_map.get("STRATA_PRESET") or "").strip() or "qwen38" in env_map.get("STRATA_PRESET", "").lower():
+                variant = env_map["STRATA_MODEL"]
+                env_map["STRATA_PRESET"] = f"Qwen4-Manager-{variant}-abliterated" if "abliterated" in selected_name_lower else f"Qwen4-Manager-{variant}"
+            strata_settings = get_strata_settings(env_map)
+        else:
+            env_map["STRATA_MODEL"] = selected_model["name"]
+            env_map["STRATA_PRESET"] = configured_strata_preset
+            strata_settings = _model_scoped_strata_settings(
+                env_map, selected_model, configured_strata_preset
+            )
+
+    def persist_selected_model() -> None:
+        write_state(manager_state_file, {"last_model_id": active_model_id})
+
+    if selected_model:
+        persist_selected_model()
+        logger.info("Начальная модель менеджера: id=%s path=%s", selected_model["id"], selected_model["path"])
+    else:
+        logger.warning("Каталог моделей %s пуст: менеджер не нашёл GGUF/STRATA файлов.", model_root)
 
     # --------------------------------------------------------
     # System prompt
@@ -206,6 +320,63 @@ def main() -> None:
 
         except Exception:
             return False
+
+    def get_backend_served_model_id() -> str | None:
+        """Return the model ID accepted by the currently running Strata backend."""
+        try:
+            request = urllib.request.Request(
+                f"{backend_url}/v1/models",
+                method="GET",
+            )
+            with urllib.request.urlopen(request, timeout=5.0) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            models = payload.get("data", []) if isinstance(payload, dict) else []
+            if not isinstance(models, list):
+                return None
+            for model in models:
+                if not isinstance(model, dict):
+                    continue
+                status = model.get("status")
+                status_value = status.get("value") if isinstance(status, dict) else status
+                model_id = str(model.get("id") or "").strip()
+                if model_id and str(status_value or "").lower() == "loaded":
+                    return model_id
+            # Some Strata builds omit per-model status. Only use the sole entry
+            # in that case; never guess when the backend reports several models.
+            if len(models) == 1 and isinstance(models[0], dict):
+                model_id = str(models[0].get("id") or "").strip()
+                return model_id or None
+        except Exception as exc:
+            logger.debug("Не удалось определить ID модели Strata: %s", exc)
+        return None
+
+    def rewrite_request_model_for_backend(path_only: str, req_body: bytes | None) -> bytes | None:
+        """Translate Manager catalog IDs to the ID advertised by Strata."""
+        generation_paths = {
+            "/v1/chat/completions", "/v1/completions", "/v1/responses",
+            "/chat/completions", "/completion",
+        }
+        if path_only not in generation_paths or not req_body:
+            return req_body
+        try:
+            payload = json.loads(req_body.decode("utf-8"))
+            if not isinstance(payload, dict) or not payload.get("model"):
+                return req_body
+            served_model_id = get_backend_served_model_id()
+            if not served_model_id:
+                return req_body
+            requested_model_id = str(payload.get("model") or "")
+            if requested_model_id != served_model_id:
+                logger.info(
+                    "Преобразуем model ID для Strata: %s -> %s",
+                    requested_model_id,
+                    served_model_id,
+                )
+                payload["model"] = served_model_id
+                return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return req_body
+        return req_body
 
     # --------------------------------------------------------
     # Running state
@@ -320,6 +491,51 @@ def main() -> None:
                 )
                 return False
 
+    def select_model(model_id: str | None = None) -> dict[str, str] | None:
+        """Select a catalog model, stopping the previous backend if necessary."""
+        nonlocal active_model_id, selected_model, strata_settings
+        requested = (model_id or "").strip()
+        target = next((m for m in model_catalog if m["id"] == requested), None) if requested else None
+        if target is None:
+            # Empty or unknown IDs intentionally fall back to the last selection.
+            target = next((m for m in model_catalog if m["id"] == active_model_id), None)
+        if target is None:
+            target = selected_model or (model_catalog[0] if model_catalog else None)
+        if target is None:
+            return None
+
+        if selected_model and target["id"] == active_model_id:
+            persist_selected_model()
+            return target
+
+        if is_running() or is_healthy():
+            if not stop_backend(manual=False):
+                raise RuntimeError("Не удалось остановить текущую модель перед переключением.")
+
+        selected_model = target
+        active_model_id = target["id"]
+        env_map["STRATA_MODEL_FILE"] = target["path"]
+        env_map["STRATA_CUSTOM_LABEL"] = target["name"]
+        # Infer the custom model family/variant from its actual file name.
+        lname = target["name"].lower()
+        if "qwen4-35b-a3b" in lname:
+            env_map["STRATA_FAMILY"] = "qwen4-35b-a3b"
+            env_map["STRATA_MODEL"] = "Compact" if "compact" in lname else "Balanced"
+            if not (env_map.get("STRATA_PRESET") or "").strip() or "qwen38" in env_map.get("STRATA_PRESET", "").lower():
+                env_map["STRATA_PRESET"] = f"Qwen4-Manager-{env_map['STRATA_MODEL']}-abliterated" if "abliterated" in lname else f"Qwen4-Manager-{env_map['STRATA_MODEL']}"
+        else:
+            env_map.pop("STRATA_FAMILY", None)
+            env_map["STRATA_MODEL"] = target["name"]
+            env_map["STRATA_PRESET"] = configured_strata_preset
+            strata_settings = _model_scoped_strata_settings(
+                env_map, target, configured_strata_preset
+            )
+        if "qwen4-35b-a3b" in lname:
+            strata_settings = get_strata_settings(env_map)
+        persist_selected_model()
+        logger.info("Выбрана модель %s (%s)", target["id"], target["path"])
+        return target
+
     # --------------------------------------------------------
     # Start Strata
     # --------------------------------------------------------
@@ -328,6 +544,8 @@ def main() -> None:
     ) -> bool:
 
         from pathlib import Path
+        import json
+        import os
 
         nonlocal backend_started
         nonlocal unloaded_manually
@@ -372,43 +590,47 @@ def main() -> None:
 
             if custom_model_file:
 
-                candidate = Path(
-                    custom_model_file
-                ).expanduser()
-
+                candidate = Path(custom_model_file).expanduser()
                 if not candidate.is_absolute():
-
-                    model_root = (
-                        model_path
-                        if model_path.is_dir()
-                        else model_path.parent
-                    )
-
+                    model_root = model_path if model_path.is_dir() else model_path.parent
                     candidate = model_root / candidate
 
                 if not candidate.is_file():
                     raise FileNotFoundError(
-                        "Файл пользовательской модели не найден: "
-                        f"{candidate}"
+                        "Файл модели не найден: " f"{candidate}"
                     )
 
                 model_path = candidate
-
-                if not custom_label:
-                    custom_label = model_path.stem
-
-                logger.info(
-                    "Используется пользовательская модель: %s",
-                    model_path,
+                model_root_for_packs = Path(strata_settings["model_path"])
+                if not model_root_for_packs.is_dir():
+                    model_root_for_packs = model_root_for_packs.parent
+                packs_dir = Path(strata_settings["data_dir"]) / "Strata-data" / "packs"
+                if not packs_dir.is_dir():
+                    legacy_packs_dir = Path(strata_settings["data_dir"]) / "packs"
+                    if legacy_packs_dir.is_dir():
+                        packs_dir = legacy_packs_dir
+                normalized_stem = re.sub(r"(?i)-00001-of-\d+$", "", model_path.stem).lower()
+                has_matching_pack = packs_dir.is_dir() and any(
+                    normalized_stem in pack.name.lower()
+                    or pack.name.lower() in normalized_stem
+                    for pack in packs_dir.iterdir()
+                    if pack.is_dir()
                 )
-
-                logger.info(
-                    "Custom label: %s",
-                    custom_label,
+                is_custom_model = (
+                    model_path.suffix.lower() == ".strata"
+                    or bool(custom_label)
+                    or "gsq-rco" in model_path.name.lower()
+                    or "custom" in model_path.name.lower()
+                    or has_matching_pack
                 )
+                custom_label = custom_label or (model_path.stem if is_custom_model else "")
+
+                logger.info("Используется модель: %s", model_path)
+                if custom_label:
+                    logger.info("Custom label определён автоматически: %s", custom_label)
 
             # -------------------------------------------------
-            # Определение семейства ПОСЛЕ выбора файла модели
+            # Определение семейства после выбора модели
             # -------------------------------------------------
 
             model_name_lower = model_path.name.lower()
@@ -422,8 +644,10 @@ def main() -> None:
 
                 if "compact" in model_name_lower:
                     qwen4_model = "compact"
+
                 elif "balanced" in model_name_lower:
                     qwen4_model = "balanced"
+
                 else:
                     qwen4_model = (
                         strata_settings.get("model_name")
@@ -455,6 +679,7 @@ def main() -> None:
 
             if vision in ("true", "yes", "1", "enabled"):
                 vision = "on"
+
             elif vision in ("false", "no", "0", "disabled", ""):
                 vision = "off"
 
@@ -476,6 +701,7 @@ def main() -> None:
 
             if mtp in ("true", "yes", "1", "enabled"):
                 mtp = "on"
+
             elif mtp in ("false", "no", "0", "disabled", ""):
                 mtp = "off"
 
@@ -492,20 +718,15 @@ def main() -> None:
 
             if mtp == "on":
                 drafting = "mtp"
+
             elif mtp == "off":
                 drafting = "off"
+
             else:
                 drafting = "auto"
 
-            logger.info(
-                "MTP: %s",
-                mtp,
-            )
-
-            logger.info(
-                "Drafting: %s",
-                drafting,
-            )
+            logger.info("MTP: %s", mtp)
+            logger.info("Drafting: %s", drafting)
 
             # -------------------------------------------------
             # Loop
@@ -526,6 +747,99 @@ def main() -> None:
 
             logger.info("Vision: %s", vision)
             logger.info("Loop: %s", loop)
+
+            # -------------------------------------------------
+            # Qwen4 sampling
+            # -------------------------------------------------
+
+            qwen4_sampling = None
+
+            if is_qwen4:
+
+                def qwen4_float_env(name, default, min_value, max_value):
+
+                    raw = (
+                        env_map.get(name) or ""
+                    ).strip()
+
+                    if not raw:
+                        return float(default)
+
+                    try:
+                        value = float(raw)
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            f"Некорректное значение {name}={raw!r}. "
+                            "Ожидается число."
+                        )
+
+                    if not min_value <= value <= max_value:
+                        raise ValueError(
+                            f"{name}={value} вне допустимого диапазона "
+                            f"{min_value}..{max_value}"
+                        )
+
+                    return value
+
+                def qwen4_int_env(name, default, min_value, max_value):
+
+                    raw = (
+                        env_map.get(name) or ""
+                    ).strip()
+
+                    if not raw:
+                        return int(default)
+
+                    try:
+                        value = int(raw)
+                    except (TypeError, ValueError):
+                        raise ValueError(
+                            f"Некорректное значение {name}={raw!r}. "
+                            "Ожидается целое число."
+                        )
+
+                    if not min_value <= value <= max_value:
+                        raise ValueError(
+                            f"{name}={value} вне допустимого диапазона "
+                            f"{min_value}..{max_value}"
+                        )
+
+                    return value
+
+                # Alibaba Qwen4 recommendations:
+                # temperature = 1.0
+                # top_k = 20
+                # top_p = 0.95
+
+                qwen4_sampling = {
+                    "temperature": qwen4_float_env(
+                        "STRATA_QWEN4_TEMPERATURE",
+                        1.0,
+                        0.0,
+                        2.0,
+                    ),
+
+                    "top_k": qwen4_int_env(
+                        "STRATA_QWEN4_TOP_K",
+                        20,
+                        1,
+                        1000,
+                    ),
+
+                    "top_p": qwen4_float_env(
+                        "STRATA_QWEN4_TOP_P",
+                        0.95,
+                        0.0,
+                        1.0,
+                    ),
+                }
+
+                logger.info(
+                    "Qwen4 sampling: temperature=%s, top_k=%s, top_p=%s",
+                    qwen4_sampling["temperature"],
+                    qwen4_sampling["top_k"],
+                    qwen4_sampling["top_p"],
+                )
 
             if is_qwen4:
                 logger.info(
@@ -588,30 +902,62 @@ def main() -> None:
                 )
 
             # -------------------------------------------------
+            # Перенос путей подготовленных паков в общий каталог данных.
+            # Выполняем независимо от включения refusal projection.
+            configure_engine_data_paths(env_map, model_path)
+
             # Настройка refusal projection
             # -------------------------------------------------
 
             # Qwen4 Q4 Lite 0.1.74 не поддерживает refusal projection.
             # Используем исходный путь каталога моделей для helper.
-            configure_refusal_projection(
-                env_map,
-                str(strata_settings["model_path"]),
-            )
+            if is_qwen4:
+                logger.info("Refusal projection пропущена: текущая сборка Qwen4 Q4 Lite её не поддерживает.")
+            else:
+                configure_refusal_projection(
+                    env_map,
+                    model_path,
+                )
 
             # -------------------------------------------------
             # Сборка команды
             # -------------------------------------------------
 
+            # Keep VRAM available for other GPU workloads (for example SD 1.5).
+            # Strata Terminal exposes this engine setting through --set; the
+            # engine uses it when sizing its automatic expert cache.
+            reserve_raw = (env_map.get("STRATA_VRAM_RESERVE_MIB") or "3072").strip()
+            try:
+                vram_reserve_mib = int(reserve_raw)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Некорректное STRATA_VRAM_RESERVE_MIB="
+                    f"{reserve_raw!r}; укажите целое число MiB, например 3072."
+                )
+            if not 0 <= vram_reserve_mib <= 65536:
+                raise ValueError(
+                    "STRATA_VRAM_RESERVE_MIB должно быть в диапазоне 0..65536 MiB."
+                )
+
+            logger.info(
+                "Резерв VRAM для других приложений: %s MiB",
+                vram_reserve_mib,
+            )
+
             cmd = [
                 "launch",
                 "--model-path",
                 str(model_path),
+                "--data-dir",
+                str(strata_settings["data_dir"]),
                 "--drafting",
                 drafting,
                 "--context",
                 str(strata_settings["context_size"]),
                 "--kv",
                 strata_settings["kv_cache"],
+                "--set",
+                f"vram-reserve-mib={vram_reserve_mib}",
             ]
 
             # Пользовательская сборка Strata.
@@ -635,12 +981,12 @@ def main() -> None:
             if is_qwen4:
 
                 cmd.extend([
-                    "--model",
-                    qwen4_model,
+                    #"--model",
+                    #qwen4_model,
                     "--family",
                     "qwen4-35b-a3b",
-                    "--ple",
-                    "q4",
+                    #"--ple",
+                    #"q4",
                     "--mtp",
                     mtp,
                 ])
@@ -670,7 +1016,7 @@ def main() -> None:
 
                 model_name = strata_settings.get("model_name")
 
-                if model_name and not is_qwen4:
+                if model_name and not is_qwen4 and not custom_label:
                     cmd.extend([
                         "--model",
                         model_name,
@@ -716,9 +1062,7 @@ def main() -> None:
                 "--no-tui",
             ])
 
-            logger.info(
-                "Команда запуска Strata подготовлена."
-            )
+            logger.info("Команда запуска Strata подготовлена.")
 
             logger.info(
                 "Запускаем: %s",
@@ -726,15 +1070,131 @@ def main() -> None:
             )
 
             # -------------------------------------------------
+            # Временная установка Qwen4 sampling defaults
+            # -------------------------------------------------
+
+            sampling_config_path = None
+            original_sampling_config = None
+            sampling_config_existed = False
+
+            if is_qwen4 and qwen4_sampling is not None:
+
+                xdg_config_home = Path(
+                    os.environ.get(
+                        "XDG_CONFIG_HOME",
+                        str(Path.home() / ".config"),
+                    )
+                ).expanduser()
+
+                strata_config_dir = xdg_config_home / "strata"
+
+                strata_config_dir.mkdir(
+                    parents=True,
+                    exist_ok=True,
+                )
+
+                sampling_config_path = (
+                    strata_config_dir / "run-defaults.json"
+                )
+
+                sampling_config_existed = (
+                    sampling_config_path.is_file()
+                )
+
+                if sampling_config_existed:
+
+                    original_sampling_config = (
+                        sampling_config_path.read_text(
+                            encoding="utf-8"
+                        )
+                    )
+
+                    try:
+                        defaults_config = json.loads(
+                            original_sampling_config
+                        )
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeError(
+                            "Не удалось прочитать Strata "
+                            f"run-defaults.json: {exc}"
+                        )
+
+                    if not isinstance(defaults_config, dict):
+                        raise RuntimeError(
+                            "Strata run-defaults.json должен "
+                            "содержать JSON-объект."
+                        )
+
+                else:
+                    defaults_config = {}
+
+                # Сохраняем все существующие настройки.
+                # Меняем только sampling.
+                defaults_config["sampling"] = qwen4_sampling
+
+                sampling_config_path.write_text(
+                    json.dumps(
+                        defaults_config,
+                        ensure_ascii=False,
+                        indent=2,
+                    ) + "\n",
+                    encoding="utf-8",
+                )
+
+                logger.info(
+                    "Временно установлены Qwen4 sampling defaults: %s",
+                    sampling_config_path,
+                )
+
+            # -------------------------------------------------
+            # Восстановление run-defaults.json
+            # -------------------------------------------------
+
+            def restore_sampling_config():
+
+                if not is_qwen4 or sampling_config_path is None:
+                    return
+
+                try:
+
+                    if sampling_config_existed:
+
+                        sampling_config_path.write_text(
+                            original_sampling_config,
+                            encoding="utf-8",
+                        )
+
+                    elif sampling_config_path.exists():
+
+                        sampling_config_path.unlink()
+
+                    logger.info(
+                        "Исходный run-defaults.json восстановлен."
+                    )
+
+                except Exception:
+                    logger.exception(
+                        "Не удалось восстановить run-defaults.json."
+                    )
+
+            # -------------------------------------------------
             # Запуск Strata
             # -------------------------------------------------
 
             try:
 
-                result = run_strata_command(
-                    cmd,
-                    timeout=health_timeout_seconds,
-                )
+                try:
+
+                    result = run_strata_command(
+                        cmd,
+                        timeout=health_timeout_seconds,
+                    )
+
+                finally:
+
+                    # Strata уже прочитала defaults при запуске.
+                    # Возвращаем глобальные настройки в исходное состояние.
+                    restore_sampling_config()
 
                 if result.stdout.strip():
                     for line in result.stdout.splitlines():
@@ -793,6 +1253,9 @@ def main() -> None:
 
                 logger.error("Таймаут запуска Strata.")
 
+                # На случай ошибки до штатного восстановления.
+                restore_sampling_config()
+
                 with state_lock:
                     backend_started = False
 
@@ -803,6 +1266,8 @@ def main() -> None:
             except Exception:
 
                 logger.exception("Ошибка запуска Strata.")
+
+                restore_sampling_config()
 
                 try:
 
@@ -931,6 +1396,15 @@ def main() -> None:
 
             self.end_headers()
 
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _send_html(self, status_code: int, html: str) -> None:
+            body = html.encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
 
@@ -1137,6 +1611,103 @@ def main() -> None:
                 return
 
             # ------------------------------------------------
+            # Manager UI and model-management endpoints
+            # ------------------------------------------------
+            if path_only in ("/", "/index.html") and not is_healthy():
+                from html import escape
+                model_options = "".join(
+                    f'<option value="{escape(m["id"], quote=True)}" {"selected" if m["id"] == active_model_id else ""}>{escape(m["name"])}</option>'
+                    for m in model_catalog
+                )
+                html = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Strata Manager</title>
+<style>body{font:16px system-ui;background:#111827;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0}
+main{width:min(560px,90vw);background:#1f2937;padding:28px;border-radius:16px}select,button{font:inherit;padding:12px;border-radius:8px;border:0;width:100%;margin-top:12px}
+button{background:#60a5fa;color:#111827;font-weight:700;cursor:pointer}small{color:#9ca3af}#status{margin-top:16px}</style></head>
+<body><main><h1>Strata Manager</h1><p>Выберите модель для запуска.</p>
+<form id="load"><select id="model">""" + model_options + """</select>
+<button id="submit" type="submit">Загрузить модель</button></form>
+<p id="status"><small>После запуска откроется WebUI Strata.</small></p>
+<script>document.getElementById('load').addEventListener('submit',async e=>{e.preventDefault();
+const b=document.getElementById('submit'),s=document.getElementById('status');b.disabled=true;s.textContent='Запуск Strata…';
+try{const r=await fetch('/load',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:document.getElementById('model').value})});
+const j=await r.json();if(!r.ok)throw new Error(j.error||'Ошибка загрузки');s.textContent='Модель запущена. Открываем WebUI…';location.href='/';}
+catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></html>"""
+                self._send_html(200, html)
+                return
+
+            if path_only == "/status":
+                with state_lock:
+                    running_now = backend_started and is_healthy()
+                    unloaded_now = unloaded_manually
+                self._send_json(200, {
+                    "status": "running" if running_now else ("unloaded" if unloaded_now else "stopped"),
+                    "active_model": active_model_id,
+                    "last_model": active_model_id,
+                })
+                return
+
+            if path_only in ("/models", "/v1/models"):
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{"id": m["id"], "object": "model", "owned_by": "strata-manager"} for m in model_catalog],
+                })
+                return
+
+            if path_only == "/load":
+                requested_id = ""
+                if self.command == "GET":
+                    from urllib.parse import parse_qs, urlsplit
+                    requested_id = (parse_qs(urlsplit(self.path).query).get("id") or [""])[0]
+                elif req_body:
+                    try:
+                        load_payload = json.loads(req_body.decode("utf-8"))
+                        if isinstance(load_payload, dict):
+                            requested_id = str(load_payload.get("id") or load_payload.get("model") or "")
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"error": "Invalid JSON body"})
+                        return
+                try:
+                    target = select_model(requested_id or None)
+                    if target is None:
+                        raise RuntimeError("В каталоге не найдено ни одной модели.")
+                    if not ensure_backend(allow_manual_wake=True):
+                        raise RuntimeError("Не удалось запустить Strata.")
+                    self._send_json(200, {"status": "loaded", "model": target["id"], "redirect": "/"})
+                except Exception as exc:
+                    logger.exception("Ошибка ручной загрузки модели")
+                    self._send_json(503, {"status": "error", "error": str(exc)})
+                return
+
+            # Resolve OpenAI-compatible model selection before waking the backend.
+            generation_paths = {
+                "/v1/chat/completions", "/v1/completions", "/v1/responses",
+                "/chat/completions", "/completion",
+            }
+            if self.command == "POST" and path_only in generation_paths:
+                request_model = ""
+                if req_body:
+                    try:
+                        request_json = json.loads(req_body.decode("utf-8"))
+                        if isinstance(request_json, dict):
+                            request_model = str(request_json.get("model") or "").strip()
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        request_json = None
+                else:
+                    request_json = None
+                valid_ids = {m["id"] for m in model_catalog}
+                if request_model not in valid_ids:
+                    target = select_model(None)
+                    if request_json is not None and target is not None:
+                        request_json["model"] = target["id"]
+                        req_body = json.dumps(request_json, ensure_ascii=False).encode("utf-8")
+                elif request_model != active_model_id:
+                    target = select_model(request_model)
+                    if request_json is not None and target is not None:
+                        request_json["model"] = target["id"]
+                        req_body = json.dumps(request_json, ensure_ascii=False).encode("utf-8")
+
+            # ------------------------------------------------
             # Manual unload
             # ------------------------------------------------
 
@@ -1212,10 +1783,8 @@ def main() -> None:
                         {
                             "object": "list",
                             "data": [
-                                {
-                                    "id": default_model_id,
-                                    "object": "model",
-                                }
+                                {"id": m["id"], "object": "model", "owned_by": "strata-manager"}
+                                for m in model_catalog
                             ],
                         },
                     )
@@ -1299,6 +1868,15 @@ def main() -> None:
                         pass
 
                     return
+
+                # --------------------------------------------
+                # Translate Manager model ID to Strata's served model ID
+                # --------------------------------------------
+
+                req_body = rewrite_request_model_for_backend(
+                    path_only,
+                    req_body,
+                )
 
                 # --------------------------------------------
                 # System prompt injection
