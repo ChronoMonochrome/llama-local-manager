@@ -957,7 +957,7 @@ def main() -> None:
                 "--kv",
                 strata_settings["kv_cache"],
                 "--set",
-                f"vram-reserve-mib={vram_reserve_mib}",
+                f"vram-reserve={vram_reserve_mib}",
             ]
 
             # Пользовательская сборка Strata.

@@ -11,6 +11,7 @@ services:
       - .env
     volumes:
       - ${MODEL_HOST_PATH}:/models
+      - ./strata-components:/opt/strata/components
       - ./strata-data:/data
       # Strata low-RAM expert packs are addressed internally as /packs.
       # Bind this path to persistent storage so it uses the host disk containing strata-data.
