@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: strata-manager:0.2.29
+    image: strata-manager:0.2.33
     container_name: strata-manager
     restart: unless-stopped
     working_dir: /app
@@ -12,9 +12,9 @@ services:
     volumes:
       - ${MODEL_HOST_PATH}:/models
       - ./strata-components:/opt/strata/components
+      # Persistent model state, configs, logs, tokenizer packs and prepared data.
       - ./strata-data:/data
-      # Strata low-RAM expert packs are addressed internally as /packs.
-      # Bind this path to persistent storage so it uses the host disk containing strata-data.
+      # Keep the low-RAM expert packs on the same persistent storage as strata-data.
       - ./strata-data/Strata-data/packs:/packs
       - ./strata-config:/data/config/strata
     ports:

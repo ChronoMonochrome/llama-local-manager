@@ -924,26 +924,8 @@ def main() -> None:
             # -------------------------------------------------
 
             # Keep VRAM available for other GPU workloads (for example SD 1.5).
-            # Strata Terminal exposes this engine setting through --set; the
-            # engine uses it when sizing its automatic expert cache.
-            reserve_raw = (env_map.get("STRATA_VRAM_RESERVE_MIB") or "3072").strip()
-            try:
-                vram_reserve_mib = int(reserve_raw)
-            except (TypeError, ValueError):
-                raise ValueError(
-                    "Некорректное STRATA_VRAM_RESERVE_MIB="
-                    f"{reserve_raw!r}; укажите целое число MiB, например 3072."
-                )
-            if not 0 <= vram_reserve_mib <= 65536:
-                raise ValueError(
-                    "STRATA_VRAM_RESERVE_MIB должно быть в диапазоне 0..65536 MiB."
-                )
-
-            logger.info(
-                "Резерв VRAM для других приложений: %s MiB",
-                vram_reserve_mib,
-            )
-
+            # Apply the engine setting only when STRATA_VRAM_RESERVE_MIB is explicitly set.
+            reserve_raw = (env_map.get("STRATA_VRAM_RESERVE_MIB") or "").strip()
             cmd = [
                 "launch",
                 "--model-path",
@@ -957,8 +939,27 @@ def main() -> None:
                 "--kv",
                 strata_settings["kv_cache"],
                 "--set",
-                f"vram-reserve={vram_reserve_mib}",
             ]
+
+            if reserve_raw:
+                try:
+                    vram_reserve_mib = int(reserve_raw)
+                except ValueError:
+                    raise ValueError(
+                        "Некорректное STRATA_VRAM_RESERVE_MIB="
+                        f"{reserve_raw!r}; укажите целое число MiB, например 3072."
+                    )
+
+                if not 0 <= vram_reserve_mib <= 65536:
+                    raise ValueError(
+                        "STRATA_VRAM_RESERVE_MIB должно быть в диапазоне 0..65536 MiB."
+                    )
+
+                cmd += [
+                    "--set",
+                    f"vram-reserve-mib={vram_reserve_mib}",
+                ]
+
 
             # Пользовательская сборка Strata.
             if custom_label:
