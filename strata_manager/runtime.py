@@ -862,6 +862,34 @@ def main() -> None:
             base_preset = strata_settings.get("base_preset")
             target_preset = strata_settings["preset"]
 
+            # Custom Qwen4 builds must not reuse the official model's saved
+            # launch preset. Strata 0.2.33 has no --name option; its launch
+            # identity is tied to the preset name. Give each custom label its
+            # own stable preset, leaving the official Balanced preset intact.
+            if is_qwen4 and custom_label:
+                custom_suffix = re.sub(
+                    r"(?i)^qwen4-35b-a3b[-_ ]*", "", custom_label
+                )
+                custom_suffix = re.sub(
+                    r"[^a-z0-9]+", "-", custom_suffix.lower()
+                ).strip("-")
+                if not custom_suffix:
+                    custom_suffix = "custom"
+                target_preset = f"Qwen4-Manager-Custom-{custom_suffix}"
+                preset_filename = re.sub(
+                    r"[^a-z0-9._-]+", "-", target_preset.lower()
+                ).strip("-")
+                target_preset_file = target_preset_file.with_name(
+                    f"{preset_filename}.json"
+                )
+                # Qwen4 custom builds are initialized directly from their
+                # family on first run; subsequent runs load their own preset.
+                base_preset = ""
+                logger.info(
+                    "Для custom-сборки выбран отдельный пресет Strata: %s",
+                    target_preset,
+                )
+
             target_exists = target_preset_file.is_file()
 
             preset_to_load = None
@@ -924,8 +952,26 @@ def main() -> None:
             # -------------------------------------------------
 
             # Keep VRAM available for other GPU workloads (for example SD 1.5).
-            # Apply the engine setting only when STRATA_VRAM_RESERVE_MIB is explicitly set.
-            reserve_raw = (env_map.get("STRATA_VRAM_RESERVE_MIB") or "").strip()
+            # Strata Terminal exposes this engine setting through --set; the
+            # engine uses it when sizing its automatic expert cache.
+            reserve_raw = (env_map.get("STRATA_VRAM_RESERVE_MIB") or "3072").strip()
+            try:
+                vram_reserve_mib = int(reserve_raw)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Некорректное STRATA_VRAM_RESERVE_MIB="
+                    f"{reserve_raw!r}; укажите целое число MiB, например 3072."
+                )
+            if not 0 <= vram_reserve_mib <= 65536:
+                raise ValueError(
+                    "STRATA_VRAM_RESERVE_MIB должно быть в диапазоне 0..65536 MiB."
+                )
+
+            logger.info(
+                "Резерв VRAM для других приложений: %s MiB",
+                vram_reserve_mib,
+            )
+
             cmd = [
                 "launch",
                 "--model-path",
@@ -939,27 +985,8 @@ def main() -> None:
                 "--kv",
                 strata_settings["kv_cache"],
                 "--set",
+                f"vram-reserve-mib={vram_reserve_mib}",
             ]
-
-            if reserve_raw:
-                try:
-                    vram_reserve_mib = int(reserve_raw)
-                except ValueError:
-                    raise ValueError(
-                        "Некорректное STRATA_VRAM_RESERVE_MIB="
-                        f"{reserve_raw!r}; укажите целое число MiB, например 3072."
-                    )
-
-                if not 0 <= vram_reserve_mib <= 65536:
-                    raise ValueError(
-                        "STRATA_VRAM_RESERVE_MIB должно быть в диапазоне 0..65536 MiB."
-                    )
-
-                cmd += [
-                    "--set",
-                    f"vram-reserve-mib={vram_reserve_mib}",
-                ]
-
 
             # Пользовательская сборка Strata.
             if custom_label:
@@ -967,6 +994,7 @@ def main() -> None:
                     "--custom-label",
                     custom_label,
                 ])
+
 
             # Загрузка существующего или базового пресета.
             if preset_to_load:

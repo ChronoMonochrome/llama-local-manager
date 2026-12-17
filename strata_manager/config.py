@@ -187,7 +187,17 @@ def get_strata_settings(
     if is_qwen4:
         # Do not inherit the Qwen3.8 base preset. Qwen4 has its own engine,
         # model package, PLE sidecar and tokenizer layout.
-        model_path = qwen4_balanced if qwen4_balanced.is_file() else model_path
+        # An explicitly selected STRATA_MODEL_FILE must win over the official
+        # Balanced file. Custom .strata builds (for example Unbound Balanced)
+        # intentionally have a different SHA-256 and are identified by their
+        # custom_id/custom_label in the Strata launch preset.
+        if custom_model_file:
+            selected_file = Path(custom_model_file).expanduser()
+            if not selected_file.is_absolute():
+                selected_file = model_root / selected_file
+            model_path = selected_file
+        else:
+            model_path = qwen4_balanced if qwen4_balanced.is_file() else model_path
         inferred_variant = "compact" if "compact" in custom_model_name else "balanced"
         model_name = inferred_variant
         model_family = "qwen4-35b-a3b"
