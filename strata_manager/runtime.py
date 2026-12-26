@@ -234,6 +234,7 @@ def main() -> None:
 
     backend_started = False
     unloaded_manually = False
+    unload_in_progress = False
 
     active_requests = 0
 
@@ -287,18 +288,41 @@ def main() -> None:
             " ".join(cmd),
         )
 
-        return subprocess.run(
+        # Run CLI and engine descendants in one process group. If CLI hangs,
+        # terminate the whole group so no orphan engine keeps VRAM allocated.
+        proc = subprocess.Popen(
             cmd,
             cwd=str(strata_settings["base_dir"]),
-            env={
-                **os.environ,
-                **env_map,
-            },
-            capture_output=True,
+            env={**os.environ, **env_map},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            logger.error(
+                "Таймаут Strata CLI (%s сек.), завершаем группу процессов.",
+                timeout,
+            )
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+            raise subprocess.TimeoutExpired(
+                cmd, timeout, output=stdout, stderr=stderr
+            ) from exc
+
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
     # --------------------------------------------------------
     # Health
@@ -392,29 +416,107 @@ def main() -> None:
 
     def stop_backend(
         manual: bool = False,
+        force: bool = False,
     ) -> bool:
 
         nonlocal backend_started
         nonlocal unloaded_manually
 
-        with backend_lock:
+        def force_kill_strata_engine() -> int:
+            """
+            Last-resort cleanup for the engine process, which is not necessarily
+            a child of the CLI process used by `strata launch --stop`.
+            Only target processes whose command line explicitly binds the
+            configured backend port. Never match this Manager process.
+            """
+            from urllib.parse import urlparse
 
-            with state_lock:
+            port = urlparse(backend_url).port
+            if not port:
+                logger.error("Не удалось определить порт Strata для SIGKILL.")
+                return 0
 
-                if active_requests > 0:
+            port_pattern = re.compile(
+                rf"(?:^|\s)--port(?:=|\s+){re.escape(str(port))}(?:\s|$)"
+            )
+            own_pid = os.getpid()
+            matches: list[int] = []
+
+            try:
+                proc_entries = os.listdir("/proc")
+            except OSError:
+                logger.exception("Не удалось прочитать /proc для поиска Strata.")
+                return 0
+
+            for entry in proc_entries:
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid == own_pid:
+                    continue
+                try:
+                    raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+                    if not raw:
+                        continue
+                    cmdline = raw.replace(b"\x00", b" ").decode(
+                        "utf-8", errors="replace"
+                    ).strip()
+                    # The backend's listening port is the identity key. This
+                    # avoids killing unrelated Python/CLI processes.
+                    if port_pattern.search(cmdline):
+                        matches.append(pid)
+                except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                    continue
+
+            killed = 0
+            for pid in matches:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed += 1
                     logger.warning(
-                        "Нельзя выгрузить Strata: "
-                        "%s активных запросов.",
+                        "Отправлен SIGKILL процессу Strata: pid=%s port=%s",
+                        pid, port,
+                    )
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    logger.exception(
+                        "Нет прав для SIGKILL процесса Strata pid=%s", pid
+                    )
+                except OSError:
+                    logger.exception(
+                        "Не удалось отправить SIGKILL процессу Strata pid=%s", pid
+                    )
+            return killed
+
+        with backend_lock:
+            with state_lock:
+                if active_requests > 0 and not force:
+                    logger.warning(
+                        "Нельзя выгрузить Strata: %s активных запросов.",
                         active_requests,
                     )
                     return False
-
+                if active_requests > 0 and force:
+                    logger.warning(
+                        "Остановка контейнера при %s активных запросах: "
+                        "принудительно завершаем Strata.",
+                        active_requests,
+                    )
                 if manual:
                     unloaded_manually = True
-
                 was_started = backend_started
 
             healthy = is_healthy()
+            if force:
+                killed = force_kill_strata_engine()
+                with state_lock:
+                    backend_started = False
+                logger.warning(
+                    "Завершение Strata при остановке Manager: SIGKILL, процессов: %s.",
+                    killed,
+                )
+                return killed > 0 or not healthy
 
             if not was_started and not healthy:
                 logger.info("Strata уже остановлена.")
@@ -425,6 +527,7 @@ def main() -> None:
                 strata_settings["preset"],
             )
 
+            graceful_error = None
             try:
                 result = run_strata_command(
                     [
@@ -435,61 +538,61 @@ def main() -> None:
                     ],
                     timeout=stop_timeout_seconds + 15,
                 )
-
                 if result.stdout.strip():
-                    logger.info(
-                        "[Strata stop] %s",
-                        result.stdout.strip(),
-                    )
-
+                    logger.info("[Strata stop] %s", result.stdout.strip())
                 if result.stderr.strip():
-                    logger.info(
-                        "[Strata stop stderr] %s",
-                        result.stderr.strip(),
-                    )
-
+                    logger.info("[Strata stop stderr] %s", result.stderr.strip())
                 if result.returncode != 0:
-                    logger.error(
-                        "Strata stop завершился с кодом %s",
-                        result.returncode,
+                    graceful_error = (
+                        f"Strata stop завершился с кодом {result.returncode}"
                     )
-                    return False
-
-                deadline = (
-                    time.monotonic()
-                    + stop_timeout_seconds
-                )
-
-                while time.monotonic() < deadline:
-
-                    if not is_healthy():
-
-                        with state_lock:
-                            backend_started = False
-
-                        logger.info("Strata остановлена.")
-                        return True
-
-                    time.sleep(0.5)
-
-                logger.error(
-                    "Strata не перестала отвечать "
-                    "после команды остановки."
-                )
-
-                return False
-
+                    logger.error(graceful_error)
             except subprocess.TimeoutExpired:
-                logger.error(
-                    "Таймаут команды остановки Strata."
-                )
-                return False
+                graceful_error = "Таймаут команды остановки Strata."
+                logger.error(graceful_error)
+            except Exception as exc:
+                graceful_error = f"Ошибка команды остановки Strata: {exc!r}"
+                logger.exception("Ошибка остановки Strata.")
 
-            except Exception:
-                logger.exception(
-                    "Ошибка остановки Strata."
-                )
-                return False
+            # Give the normal stop command a short opportunity to finish.
+            deadline = time.monotonic() + min(stop_timeout_seconds, 8)
+            while time.monotonic() < deadline:
+                if not is_healthy():
+                    with state_lock:
+                        backend_started = False
+                    logger.info("Strata остановлена штатно.")
+                    return True
+                time.sleep(0.5)
+
+            logger.error(
+                "Strata всё ещё отвечает после штатной остановки; "
+                "ищем процесс движка по backend-порту и отправляем SIGKILL."
+            )
+            killed = force_kill_strata_engine()
+
+            # SIGKILL is asynchronous; wait briefly for process exit and port release.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not is_healthy():
+                    with state_lock:
+                        backend_started = False
+                    logger.warning(
+                        "Strata принудительно остановлена (SIGKILL, процессов: %s).",
+                        killed,
+                    )
+                    return True
+                time.sleep(0.25)
+
+            logger.error(
+                "После SIGKILL backend всё ещё отвечает. "
+                "Возможно, процесс не совпал по аргументу --port %s.",
+                __import__("urllib.parse", fromlist=["urlparse"]).urlparse(
+                    backend_url
+                ).port,
+            )
+            if graceful_error:
+                logger.error("Причина штатной остановки: %s", graceful_error)
+            return False
 
     def select_model(model_id: str | None = None) -> dict[str, str] | None:
         """Select a catalog model, stopping the previous backend if necessary."""
@@ -956,7 +1059,6 @@ def main() -> None:
                     )
 
                 cmd += [
-                    "--set",
                     f"vram-reserve-mib={vram_reserve_mib}",
                 ]
 
@@ -1514,6 +1616,7 @@ def main() -> None:
         # ----------------------------------------------------
 
         def _handle(self) -> None:
+            nonlocal unload_in_progress, unloaded_manually
 
             path_only = self.path.split("?", 1)[0]
 
@@ -1642,7 +1745,7 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
                     running_now = backend_started and is_healthy()
                     unloaded_now = unloaded_manually
                 self._send_json(200, {
-                    "status": "running" if running_now else ("unloaded" if unloaded_now else "stopped"),
+                    "status": "unloading" if unload_in_progress else ("running" if running_now else ("unloaded" if unloaded_now else "stopped")),
                     "active_model": active_model_id,
                     "last_model": active_model_id,
                 })
@@ -1709,49 +1812,55 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
                         req_body = json.dumps(request_json, ensure_ascii=False).encode("utf-8")
 
             # ------------------------------------------------
-            # Manual unload
-            # ------------------------------------------------
+            # Manual unload is asynchronous so API clients with short
+            # request timeouts receive an immediate acknowledgement.
+            if path_only in ("/unload", "/admin/unload"):
+                with state_lock:
+                    active = active_requests
+                    already_unloading = unload_in_progress
+                    if active == 0 and not already_unloading:
+                        unloaded_manually = True
+                        unload_in_progress = True
 
-            if path_only in (
-                "/unload",
-                "/admin/unload",
-            ):
+                if active > 0:
+                    self._send_json(409, {
+                        "status": "busy",
+                        "error": "Cannot unload while requests are active.",
+                        "active_requests": active,
+                    })
+                    return
 
-                stopped = stop_backend(manual=True)
+                if already_unloading:
+                    self._send_json(202, {
+                        "status": "unloading",
+                        "unloaded": False,
+                    })
+                    return
 
-                if not stopped:
-
-                    with state_lock:
-                        active = active_requests
-
-                    if active > 0:
-
-                        self._send_json(
-                            409,
-                            {
-                                "status": "busy",
-                                "error": (
-                                    "Cannot unload while "
-                                    "requests are active."
-                                ),
-                                "active_requests": active,
-                            },
+                def unload_worker() -> None:
+                    nonlocal unload_in_progress
+                    try:
+                        stopped = stop_backend(manual=True)
+                        logger.info(
+                            "Асинхронная выгрузка Strata завершена: stopped=%s",
+                            stopped,
                         )
+                    except Exception:
+                        logger.exception("Ошибка асинхронной выгрузки Strata.")
+                    finally:
+                        with state_lock:
+                            unload_in_progress = False
 
-                        return
-
-                self._send_json(
-                    200,
-                    {
-                        "status": (
-                            "unloaded"
-                            if stopped
-                            else "already_unloaded"
-                        ),
-                        "unloaded": stopped,
-                    },
-                )
-
+                threading.Thread(
+                    target=unload_worker,
+                    daemon=True,
+                    name="strata-manual-unload",
+                ).start()
+                self._send_json(202, {
+                    "status": "unloading",
+                    "unloaded": False,
+                    "message": "Unload accepted; poll /status until unloaded.",
+                })
                 return
 
             # ------------------------------------------------
@@ -2180,11 +2289,6 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
         with state_lock:
             active = active_requests
 
-        if active == 0:
-            stop_backend(manual=False)
-        else:
-            logger.warning(
-                "Остались активные запросы (%s). "
-                "Не останавливаем Strata принудительно.",
-                active,
-            )
+        # Container shutdown is a hard boundary: do not leave the detached
+        # Strata engine alive when Docker is stopping this container.
+        stop_backend(manual=False, force=True)
