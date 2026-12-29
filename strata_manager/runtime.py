@@ -1318,6 +1318,52 @@ def main() -> None:
 
             try:
 
+                # Strata persists launch overrides independently of the CLI
+                # arguments. A stale profile value can therefore override the
+                # --parallel value above (for example, saved parallel=2 while
+                # Manager is configured with STRATA_WORKERS=1). Keep the
+                # profile synchronized with Manager immediately before every
+                # launch so .env remains the single source of truth.
+                if workers_raw:
+                    profile_slug = re.sub(
+                        r"[^a-z0-9._-]+",
+                        "-",
+                        target_preset.strip().lower(),
+                    ).strip("-")
+                    profile_slug = re.sub(r"-+", "-", profile_slug)
+                    profile_name = f"launch-{profile_slug}"
+                    profile_result = run_strata_command(
+                        [
+                            "profile",
+                            "set",
+                            profile_name,
+                            f"parallel={workers}",
+                        ],
+                        timeout=30,
+                    )
+                    if profile_result.stdout.strip():
+                        logger.info(
+                            "[Strata profile] %s",
+                            profile_result.stdout.strip(),
+                        )
+                    if profile_result.stderr.strip():
+                        logger.info(
+                            "[Strata profile stderr] %s",
+                            profile_result.stderr.strip(),
+                        )
+                    if profile_result.returncode != 0:
+                        raise RuntimeError(
+                            "Не удалось синхронизировать parallel в профиле "
+                            f"Strata {profile_name!r}: код "
+                            f"{profile_result.returncode}"
+                        )
+                    logger.info(
+                        "Профиль Strata синхронизирован: %s parallel=%s "
+                        "(источник: STRATA_WORKERS).",
+                        profile_name,
+                        workers,
+                    )
+
                 try:
 
                     result = run_strata_command(
