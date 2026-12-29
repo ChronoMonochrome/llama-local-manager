@@ -18,7 +18,7 @@ services:
       - ./strata-data/Strata-data/packs:/packs
       - ./strata-config:/data/config/strata
     ports:
-      - "127.0.0.1:8080:8080"
+      - "0.0.0.0:8080:8080"
     gpus: all
     environment:
       BASE_DIR: /app
@@ -43,15 +43,3 @@ services:
         hard: -1
     stop_grace_period: 2m
 
-  ngrok:
-    image: ngrok/ngrok:latest
-    container_name: strata-ngrok
-    restart: unless-stopped
-    depends_on:
-      - strata-manager
-    command:
-      - http
-      - --domain=${NGROK_STATIC_DOMAIN}
-      - strata-manager:8080
-    environment:
-      NGROK_AUTHTOKEN: ${NGROK_TOKEN}

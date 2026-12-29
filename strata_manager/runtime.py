@@ -1041,8 +1041,39 @@ def main() -> None:
                 str(strata_settings["context_size"]),
                 "--kv",
                 strata_settings["kv_cache"],
-                "--set",
             ]
+
+            # Optional request concurrency. STRATA_WORKERS maps to Strata's
+            # --parallel setting; when unset, Strata keeps its automatic fit.
+            workers_raw = (
+                env_map.get("STRATA_WORKERS")
+                or env_map.get("WORKERS")
+                or ""
+            ).strip()
+            if workers_raw:
+                try:
+                    workers = int(workers_raw)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Некорректное STRATA_WORKERS={workers_raw!r}; "
+                        "укажите целое число от 1 до 32."
+                    ) from exc
+
+                if not 1 <= workers <= 32:
+                    raise ValueError(
+                        "STRATA_WORKERS должно быть в диапазоне 1..32."
+                    )
+
+                cmd.extend(["--parallel", str(workers)])
+                logger.info(
+                    "Параллельная обработка Strata: workers=%s (--parallel %s).",
+                    workers,
+                    workers,
+                )
+            else:
+                logger.info(
+                    "STRATA_WORKERS не задан: Strata выберет параллелизм автоматически."
+                )
 
             if reserve_raw:
                 try:
@@ -1058,9 +1089,10 @@ def main() -> None:
                         "STRATA_VRAM_RESERVE_MIB должно быть в диапазоне 0..65536 MiB."
                     )
 
-                cmd += [
+                cmd.extend([
+                    "--set",
                     f"vram-reserve-mib={vram_reserve_mib}",
-                ]
+                ])
 
 
             # Пользовательская сборка Strata.
@@ -2197,10 +2229,19 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
 
     try:
 
-        public_url = start_ngrok_tunnel(
-            listen_port,
-            env_map=env_map,
-        )
+        try:
+            public_url = start_ngrok_tunnel(
+                listen_port,
+                env_map=env_map,
+            )
+        except Exception:
+            # Public tunnelling is optional: a failed ngrok connection must
+            # never prevent the local Manager/API from starting.
+            public_url = None
+            logger.exception(
+                "Не удалось запустить ngrok. Strata Manager продолжит работу "
+                "без публичного туннеля."
+            )
 
         logger.info("=" * 60)
         logger.info("Strata Manager запущен.")
@@ -2263,7 +2304,12 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
 
         httpd.server_close()
 
-        stop_ngrok_tunnel(public_url)
+        try:
+            stop_ngrok_tunnel(public_url)
+        except Exception:
+            logger.exception(
+                "Ошибка остановки ngrok; продолжаем штатное завершение Manager."
+            )
 
         # Дожидаемся завершения активных запросов.
         deadline = (

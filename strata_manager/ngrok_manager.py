@@ -13,9 +13,19 @@ logger = logging.getLogger("strata-manager")
 
 try:
     from pyngrok import ngrok  # type: ignore
-    ngrok.kill()
 except ImportError:
     ngrok = None  # type: ignore
+else:
+    # pyngrok may be installed while its local agent is unavailable or stale.
+    # Cleanup is best-effort and must not abort importing the Manager.
+    try:
+        ngrok.kill()
+    except Exception:
+        logger.warning(
+            "Не удалось предварительно остановить старый ngrok agent; "
+            "Manager продолжит запуск.",
+            exc_info=True,
+        )
 
 # ============================================================
 # ngrok helpers
