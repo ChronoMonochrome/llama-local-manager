@@ -16,5 +16,7 @@ RUN /opt/strata/terminal/python/bin/python3.12 /tmp/patch_strata_vision.py \
 # Do not overlay /opt/strata/components with a host directory: that would hide
 # the engine shipped in this image and could leave the old q4-lite component active.
 
+# llamAmpere lifecycle uses the Docker Engine HTTP API via Python stdlib; no pip required.
+
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/opt/strata/terminal/python/bin/python3.12", "/app/strata_manager.py"]

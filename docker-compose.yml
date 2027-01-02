@@ -17,6 +17,8 @@ services:
       # Keep the low-RAM expert packs on the same persistent storage as strata-data.
       - ./strata-data/Strata-data/packs:/packs
       - ./strata-config:/data/config/strata
+      # Manager controls the isolated llamAmpere container through Docker Engine API.
+      - /var/run/docker.sock:/var/run/docker.sock
     ports:
       - "0.0.0.0:8080:8080"
     gpus: all
@@ -24,6 +26,7 @@ services:
       BASE_DIR: /app
       STRATA_BIN: /opt/strata/terminal/bin/strata
       STRATA_MODEL_PATH: /models
+      MODEL_CONTAINER_PATH: /models
       HOME: /data/home
       XDG_CONFIG_HOME: /data/config
       XDG_STATE_HOME: /data/state
@@ -31,6 +34,12 @@ services:
       LISTEN_HOST: "0.0.0.0"
       LISTEN_PORT: "8080"
       BACKEND_HOST: "127.0.0.1"
+      LLAMA_CONTAINER_NAME: ${LLAMA_CONTAINER_NAME:-llama-engine}
+      LLAMA_IMAGE: ${LLAMA_IMAGE:-llamampere:server-cuda12}
+      LLAMA_HOST: ${LLAMA_CONTAINER_NAME:-llama-engine}
+      LLAMA_PORT: ${LLAMA_PORT:-8081}
+      LLAMA_CONTAINER_PORT: ${LLAMA_CONTAINER_PORT:-8081}
+      LLAMA_DOCKER_NETWORK: strata-net
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       PYTHONUNBUFFERED: "1"
@@ -42,4 +51,11 @@ services:
         soft: -1
         hard: -1
     stop_grace_period: 2m
+    networks:
+      - strata-net
 
+
+networks:
+  strata-net:
+    name: strata-net
+    driver: bridge

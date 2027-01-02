@@ -28,6 +28,7 @@ from .config import (
 from .ngrok_manager import start_ngrok_tunnel, stop_ngrok_tunnel
 from .system_prompt import inject_system_prompt
 from .model_registry import discover_models, read_state, write_state
+from .llama_backend import LlamAmpereBackend
 
 logger = logging.getLogger("strata-manager")
 
@@ -96,6 +97,15 @@ def _model_scoped_strata_settings(
 def main() -> None:
 
     env_map = load_env_map()
+
+    # Prevent Strata CLI from checking/downloading engine updates on each launch.
+    # Keep an explicit value from the Manager .env file if the user supplied one.
+    env_map.setdefault("STRATA_NO_AUTO_UPDATE", "1")
+    logger.info(
+        "Strata automatic engine updates: %s",
+        "disabled" if env_map.get("STRATA_NO_AUTO_UPDATE", "").strip().lower() in ("1", "true", "yes", "on") else "enabled",
+    )
+
     configured_strata_preset = (env_map.get("STRATA_PRESET") or "").strip()
     write_strata_defaults(env_map)
 
@@ -123,9 +133,11 @@ def main() -> None:
 
     backend_port = strata_settings["port"]
 
-    backend_url = (
-        f"http://{backend_host}:{backend_port}"
-    )
+    backend_urls = {
+        "strata": f"http://{backend_host}:{backend_port}",
+        "llamampere": f"http://{(env_map.get('LLAMA_HOST') or 'llama-engine').strip()}:{_parse_int(env_map, 'LLAMA_CONTAINER_PORT', 8081)}",
+    }
+    backend_url = backend_urls["strata"]
 
     # --------------------------------------------------------
     # Timeouts
@@ -173,6 +185,12 @@ def main() -> None:
     state_root = Path(env_map.get("XDG_STATE_HOME") or "/data/state").expanduser()
     manager_state_file = state_root / "strata-manager" / "state.json"
     persisted_state = read_state(manager_state_file)
+    # Every Manager start returns to the model/engine selection screen.
+    # Persisted engine choice is intentionally not restored: in particular,
+    # llamAmpere must never start merely because it was selected last time.
+    selected_engine = "strata"
+    backend_url = backend_urls[selected_engine]
+    llama_backend = LlamAmpereBackend(env_map, model_root)
     configured_model_file = (env_map.get("STRATA_MODEL_FILE") or "").strip()
     selected_model = next(
         (item for item in model_catalog if configured_model_file and
@@ -205,7 +223,77 @@ def main() -> None:
             )
 
     def persist_selected_model() -> None:
-        write_state(manager_state_file, {"last_model_id": active_model_id})
+        write_state(manager_state_file, {"last_model_id": active_model_id, "engine": selected_engine})
+
+    def set_engine(engine: str, model_id: str | None = None) -> None:
+        nonlocal selected_engine, backend_url, backend_started, engine_switching
+        engine = (engine or "").strip().lower()
+        if engine not in {"strata", "llamampere"}:
+            raise ValueError("Неизвестный backend. Допустимы strata и llamampere.")
+
+        # Validate the target model before mutating runtime state. The model
+        # dropdown is shared, but llamAmpere accepts only GGUF files.
+        target_model = None
+        if model_id:
+            target_model = next((m for m in model_catalog if m["id"] == model_id), None)
+            if target_model is None:
+                raise ValueError(f"Модель {model_id!r} отсутствует в каталоге.")
+            if engine == "llamampere" and Path(target_model["path"]).suffix.lower() != ".gguf":
+                raise RuntimeError("Для llamAmpere выберите GGUF-модель.")
+
+        if target_model is not None and target_model["id"] != active_model_id:
+            select_model(target_model["id"])
+
+        with state_lock:
+            if engine == selected_engine:
+                # Persist even when the requested engine is already active;
+                # this makes the UI's explicit selection survive restarts.
+                persist_selected_model()
+                return
+            if engine_switching:
+                raise RuntimeError("Переключение backend уже выполняется.")
+            engine_switching = True
+        try:
+            deadline = time.monotonic() + stop_timeout_seconds
+            while True:
+                with state_lock:
+                    current_requests = active_requests
+                if current_requests == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"Таймаут ожидания активных запросов: осталось {current_requests}."
+                    )
+                time.sleep(0.1)
+            if engine == "llamampere":
+                if selected_model is None or Path(selected_model["path"]).suffix.lower() != ".gguf":
+                    raise RuntimeError("Для llamAmpere сначала выберите GGUF-модель.")
+                # Validate model/mmproj paths and prepare Docker before stopping Strata.
+                llama_backend.command(selected_model)
+                llama_backend.prepare()
+            # llamAmpere is a detached container and may still be loading after
+            # a Manager restart even when /health is not ready yet. Always ask
+            # Docker to stop/remove that managed container before switching away.
+            if selected_engine == "llamampere":
+                if not stop_backend(manual=False):
+                    raise RuntimeError("Не удалось остановить контейнер llamAmpere перед переключением.")
+            else:
+                # Always serialize a switch-away from Strata through stop_backend.
+                # ensure_backend() holds backend_lock for the entire asynchronous
+                # CLI launch. Calling stop_backend(force=True) therefore waits for
+                # an in-flight launch to finish, then kills the engine process by
+                # its dedicated backend port even if backend_started/health had
+                # not yet become true when the UI request arrived.
+                if not stop_backend(manual=False, force=True):
+                    raise RuntimeError("Не удалось остановить текущий backend перед переключением.")
+            selected_engine = engine
+            backend_url = backend_urls[engine]
+            backend_started = False
+            persist_selected_model()
+            logger.info("Выбран backend: %s", selected_engine)
+        finally:
+            with state_lock:
+                engine_switching = False
 
     if selected_model:
         persist_selected_model()
@@ -237,6 +325,7 @@ def main() -> None:
     unload_in_progress = False
 
     active_requests = 0
+    engine_switching = False
 
     last_activity = time.monotonic()
 
@@ -252,12 +341,15 @@ def main() -> None:
         with state_lock:
             last_activity = time.monotonic()
 
-    def request_enter() -> None:
+    def request_enter() -> bool:
         nonlocal active_requests
 
         with state_lock:
+            if engine_switching:
+                return False
             active_requests += 1
             last_activity = time.monotonic()
+            return True
 
     def request_leave() -> None:
         nonlocal active_requests
@@ -346,7 +438,7 @@ def main() -> None:
             return False
 
     def get_backend_served_model_id() -> str | None:
-        """Return the model ID accepted by the currently running Strata backend."""
+        """Return the model ID accepted by the currently running inference backend."""
         try:
             request = urllib.request.Request(
                 f"{backend_url}/v1/models",
@@ -371,11 +463,11 @@ def main() -> None:
                 model_id = str(models[0].get("id") or "").strip()
                 return model_id or None
         except Exception as exc:
-            logger.debug("Не удалось определить ID модели Strata: %s", exc)
+            logger.debug("Не удалось определить ID модели backend: %s", exc)
         return None
 
     def rewrite_request_model_for_backend(path_only: str, req_body: bytes | None) -> bytes | None:
-        """Translate Manager catalog IDs to the ID advertised by Strata."""
+        """Translate Manager catalog IDs to the ID advertised by the active backend."""
         generation_paths = {
             "/v1/chat/completions", "/v1/completions", "/v1/responses",
             "/chat/completions", "/completion",
@@ -392,7 +484,7 @@ def main() -> None:
             requested_model_id = str(payload.get("model") or "")
             if requested_model_id != served_model_id:
                 logger.info(
-                    "Преобразуем model ID для Strata: %s -> %s",
+                    "Преобразуем model ID для backend: %s -> %s",
                     requested_model_id,
                     served_model_id,
                 )
@@ -421,6 +513,19 @@ def main() -> None:
 
         nonlocal backend_started
         nonlocal unloaded_manually
+
+        if selected_engine == "llamampere":
+            with backend_lock:
+                with state_lock:
+                    if active_requests > 0 and not force:
+                        logger.warning("Нельзя остановить llamAmpere: %s активных запросов.", active_requests)
+                        return False
+                    if manual:
+                        unloaded_manually = True
+                ok = llama_backend.stop(stop_timeout_seconds)
+                with state_lock:
+                    backend_started = False if ok else backend_started
+                return ok
 
         def force_kill_strata_engine() -> int:
             """
@@ -611,7 +716,7 @@ def main() -> None:
             persist_selected_model()
             return target
 
-        if is_running() or is_healthy():
+        if selected_engine == "llamampere" or is_running() or is_healthy():
             if not stop_backend(manual=False):
                 raise RuntimeError("Не удалось остановить текущую модель перед переключением.")
 
@@ -665,13 +770,42 @@ def main() -> None:
                 if allow_manual_wake:
                     unloaded_manually = False
 
-            if is_healthy():
-
+            if selected_engine == "llamampere":
+                if is_healthy():
+                    with state_lock:
+                        backend_started = True
+                    touch()
+                    return True
+                if selected_model is None:
+                    raise RuntimeError("Не выбрана модель для llamAmpere.")
+                if Path(selected_model["path"]).suffix.lower() != ".gguf":
+                    raise RuntimeError("llamAmpere поддерживает только GGUF-модели.")
+                logger.info("Запускаем llamAmpere для модели %s...", selected_model["id"])
+                llama_backend.start(selected_model)
+                if not llama_backend.wait_healthy(health_timeout_seconds):
+                    logs = llama_backend.logs()
+                    llama_backend.stop(stop_timeout_seconds)
+                    raise RuntimeError("llamAmpere не прошёл health check за отведённое время.\n" + logs[-12000:])
                 with state_lock:
                     backend_started = True
+                touch()
+                logger.info("llamAmpere готов: %s", backend_url)
+                return True
 
+            if is_healthy():
+                with state_lock:
+                    backend_started = True
                 touch()
                 return True
+
+            # Fail closed: no Strata CLI command may run unless Strata is the
+            # selected backend. This protects the launch path from stale or
+            # concurrently changed engine state.
+            if selected_engine != "strata":
+                raise RuntimeError(
+                    "Отказ от запуска Strata: выбран другой backend "
+                    f"({selected_engine!r})."
+                )
 
             logger.info("Запускаем Strata...")
 
@@ -1318,51 +1452,15 @@ def main() -> None:
 
             try:
 
-                # Strata persists launch overrides independently of the CLI
-                # arguments. A stale profile value can therefore override the
-                # --parallel value above (for example, saved parallel=2 while
-                # Manager is configured with STRATA_WORKERS=1). Keep the
-                # profile synchronized with Manager immediately before every
-                # launch so .env remains the single source of truth.
-                if workers_raw:
-                    profile_slug = re.sub(
-                        r"[^a-z0-9._-]+",
-                        "-",
-                        target_preset.strip().lower(),
-                    ).strip("-")
-                    profile_slug = re.sub(r"-+", "-", profile_slug)
-                    profile_name = f"launch-{profile_slug}"
-                    profile_result = run_strata_command(
-                        [
-                            "profile",
-                            "set",
-                            profile_name,
-                            f"parallel={workers}",
-                        ],
-                        timeout=30,
-                    )
-                    if profile_result.stdout.strip():
-                        logger.info(
-                            "[Strata profile] %s",
-                            profile_result.stdout.strip(),
-                        )
-                    if profile_result.stderr.strip():
-                        logger.info(
-                            "[Strata profile stderr] %s",
-                            profile_result.stderr.strip(),
-                        )
-                    if profile_result.returncode != 0:
-                        raise RuntimeError(
-                            "Не удалось синхронизировать parallel в профиле "
-                            f"Strata {profile_name!r}: код "
-                            f"{profile_result.returncode}"
-                        )
-                    logger.info(
-                        "Профиль Strata синхронизирован: %s parallel=%s "
-                        "(источник: STRATA_WORKERS).",
-                        profile_name,
-                        workers,
-                    )
+                # Pass parallel directly to `strata launch` via --parallel.
+                # Do not mutate Strata profiles here: `profile set` only works
+                # for profiles that have already been created and was causing
+                # every launch (including previously working Qwen4 models) to
+                # fail before the actual launch command was executed.
+                logger.info(
+                    "Параллельность Strata передаётся непосредственно в launch: parallel=%s.",
+                    workers if workers_raw else "значение CLI по умолчанию",
+                )
 
                 try:
 
@@ -1792,10 +1890,28 @@ def main() -> None:
 
                 return
 
+            # Snapshot manual-unload state before routing decisions.
+            # The same value is used later by manual-unload protection.
+            with state_lock:
+                manual_hold = unloaded_manually
+
             # ------------------------------------------------
             # Manager UI and model-management endpoints
             # ------------------------------------------------
-            if path_only in ("/", "/index.html") and not is_healthy():
+            # Keep the selector available at /manager, but when Strata is
+            # already healthy make the public root serve Strata's own WebUI.
+            # This avoids trapping the user on the Manager selection page after
+            # a successful model load or a browser refresh.
+            manager_page_requested = path_only == "/manager"
+            strata_webui_ready = (
+                path_only in ("/", "/index.html")
+                and selected_engine == "strata"
+                and not manual_hold
+                and is_healthy()
+            )
+            if manager_page_requested or (
+                path_only in ("/", "/index.html") and not strata_webui_ready
+            ):
                 from html import escape
                 model_options = "".join(
                     f'<option value="{escape(m["id"], quote=True)}" {"selected" if m["id"] == active_model_id else ""}>{escape(m["name"])}</option>'
@@ -1806,26 +1922,52 @@ def main() -> None:
 <style>body{font:16px system-ui;background:#111827;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0}
 main{width:min(560px,90vw);background:#1f2937;padding:28px;border-radius:16px}select,button{font:inherit;padding:12px;border-radius:8px;border:0;width:100%;margin-top:12px}
 button{background:#60a5fa;color:#111827;font-weight:700;cursor:pointer}small{color:#9ca3af}#status{margin-top:16px}</style></head>
-<body><main><h1>Strata Manager</h1><p>Выберите модель для запуска.</p>
+<body><main><h1>Strata Manager</h1><p>Выберите движок и модель.</p>
+<select id="engine"><option value="strata">Strata</option><option value="llamampere">llamAmpere</option></select>
 <form id="load"><select id="model">""" + model_options + """</select>
 <button id="submit" type="submit">Загрузить модель</button></form>
-<p id="status"><small>После запуска откроется WebUI Strata.</small></p>
-<script>document.getElementById('load').addEventListener('submit',async e=>{e.preventDefault();
-const b=document.getElementById('submit'),s=document.getElementById('status');b.disabled=true;s.textContent='Запуск Strata…';
-try{const r=await fetch('/load',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:document.getElementById('model').value})});
-const j=await r.json();if(!r.ok)throw new Error(j.error||'Ошибка загрузки');s.textContent='Модель запущена. Открываем WebUI…';location.href='/';}
+<p id="status"><small>Загрузка состояния…</small></p><p><a href="http://localhost:8081/" target="_blank" rel="noopener">WebUI llamAmpere (порт 8081)</a></p>
+<script>Promise.all([fetch('/engine').then(r=>r.json()),fetch('/status').then(r=>r.json())]).then(([e,j])=>{document.getElementById('engine').value=e.engine||'strata';document.getElementById('status').textContent='Backend: '+(j.engine||e.engine)+' · '+j.status+' · model: '+(j.active_model||'—')});document.getElementById('load').addEventListener('submit',async e=>{e.preventDefault();
+const b=document.getElementById('submit'),s=document.getElementById('status');b.disabled=true;s.textContent='Переключение движка и запуск…';
+try{const er=await fetch('/engine',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({engine:document.getElementById('engine').value,model:document.getElementById('model').value})});const ej=await er.json();if(!er.ok)throw new Error(ej.error||'Ошибка переключения движка');const r=await fetch('/load',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:document.getElementById('model').value})});
+const j=await r.json();if(!r.ok)throw new Error(j.error||'Ошибка загрузки');s.textContent='Backend '+ej.engine+' запущен; модель '+j.model+'. Manager: /manager. WebUI llamAmpere: localhost:8081.';}
 catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></html>"""
                 self._send_html(200, html)
                 return
 
+            if path_only == "/engine":
+                if self.command == "GET":
+                    self._send_json(200, {"engine": selected_engine, "available": ["strata", "llamampere"]})
+                    return
+                if self.command == "POST":
+                    try:
+                        payload = json.loads(req_body.decode("utf-8")) if req_body else {}
+                        requested_engine = str(payload.get("engine") or "strata").strip().lower()
+                        requested_model = str(payload.get("model") or payload.get("model_id") or "").strip() or None
+                        logger.info(
+                            "Запрос переключения backend из WebUI: engine=%s model=%s",
+                            requested_engine,
+                            requested_model or active_model_id,
+                        )
+                        set_engine(requested_engine, requested_model)
+                        self._send_json(200, {"status": "selected", "engine": selected_engine})
+                    except Exception as exc:
+                        self._send_json(409, {"status": "error", "error": str(exc), "engine": selected_engine})
+                    return
+
             if path_only == "/status":
                 with state_lock:
-                    running_now = backend_started and is_healthy()
+                    switching_now = engine_switching
                     unloaded_now = unloaded_manually
+                healthy_now = is_healthy()
+                with state_lock:
+                    starting_now = backend_started and not healthy_now
                 self._send_json(200, {
-                    "status": "unloading" if unload_in_progress else ("running" if running_now else ("unloaded" if unloaded_now else "stopped")),
+                    "status": "switching" if switching_now else ("unloading" if unload_in_progress else ("running" if healthy_now else ("starting" if starting_now else ("unloaded" if unloaded_now else "stopped")))),
                     "active_model": active_model_id,
                     "last_model": active_model_id,
+                    "engine": selected_engine,
+                    "backend_url": backend_url,
                 })
                 return
 
@@ -1837,6 +1979,11 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
                 return
 
             if path_only == "/load":
+                with state_lock:
+                    switching_now = engine_switching
+                if switching_now:
+                    self._send_json(503, {"status": "switching_backend", "error": "Backend is switching."})
+                    return
                 requested_id = ""
                 if self.command == "GET":
                     from urllib.parse import parse_qs, urlsplit
@@ -1854,7 +2001,7 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
                     if target is None:
                         raise RuntimeError("В каталоге не найдено ни одной модели.")
                     if not ensure_backend(allow_manual_wake=True):
-                        raise RuntimeError("Не удалось запустить Strata.")
+                        raise RuntimeError(f"Не удалось запустить backend {selected_engine}.")
                     self._send_json(200, {"status": "loaded", "model": target["id"], "redirect": "/"})
                 except Exception as exc:
                     logger.exception("Ошибка ручной загрузки модели")
@@ -1945,9 +2092,6 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
             # Manual unload protection
             # ------------------------------------------------
 
-            with state_lock:
-                manual_hold = unloaded_manually
-
             wake_paths = {
                 "/v1/chat/completions",
                 "/v1/completions",
@@ -1993,7 +2137,12 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
             # Protect against idle unload during requests
             # ------------------------------------------------
 
-            request_enter()
+            if not request_enter():
+                self._send_json(503, {
+                    "status": "switching_backend",
+                    "error": "Backend is switching; retry the request shortly.",
+                })
+                return
 
             try:
 
@@ -2058,7 +2207,7 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
                     return
 
                 # --------------------------------------------
-                # Translate Manager model ID to Strata's served model ID
+                # Translate Manager model ID to active backend's served model ID
                 # --------------------------------------------
 
                 req_body = rewrite_request_model_for_backend(
@@ -2236,6 +2385,26 @@ catch(x){s.textContent=x.message;b.disabled=false;}});</script></main></body></h
     # ========================================================
     # Startup
     # ========================================================
+
+    logger.info(
+        "Выбранный backend при старте Manager: %s (state=%s, DEFAULT_ENGINE=%s).",
+        selected_engine,
+        manager_state_file,
+        "strata (fixed startup default)",
+    )
+
+    # Do not auto-attach to or launch an inference backend on Manager startup.
+    # The browser selection page is the explicit entry point. Stop a leftover
+    # managed llamAmpere container so a previous session cannot keep occupying
+    # VRAM while the user is choosing a backend/model.
+    backend_started = False
+    try:
+        if not llama_backend.stop(stop_timeout_seconds):
+            logger.warning("Не удалось остановить оставшийся контейнер llamAmpere при старте Manager.")
+        else:
+            logger.info("Автозапуск backend отключён; ожидаем выбор модели в браузере.")
+    except Exception:
+        logger.exception("Не удалось проверить/остановить оставшийся контейнер llamAmpere.")
 
     threading.Thread(
         target=idle_watcher,
